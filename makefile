@@ -1,7 +1,13 @@
 CC := gcc
 log := Thirdparty/log/log.h Thirdparty/log/log.c
+json:= Thirdparty/cJSON/cJSON.h Thirdparty/cJSON/cJSON.c
 
 log_test: Test/log_Test/log_test.c $(log)
+	-$(CC) $^ -o $@ -IThirdparty
+	-./$@
+	-rm $@
+
+cjson_test: Test/cJSON_test/cjson_test.c $(json) $(log)
 	-$(CC) $^ -o $@ -IThirdparty
 	-./$@
 	-rm $@
