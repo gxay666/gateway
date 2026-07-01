@@ -24,6 +24,11 @@ app_message_test: Test/app_message_test.c $(app_message) $(app_common) $(log) $(
 	-$(CC) $(CFLAGS) $^ -o $@ -I app -I Thirdparty
 	-./$@
 	-rm $@
+mqtt_test: Test/mqtt_test.c
+	-$(CC) $^ -o $@ -lpaho-mqtt3c
+	-./$@
+	-rm $@
 # gcc -I 选项用于指定包含文件（header files）的搜索路径
 # $^: 所有依赖
 # $@：目标名
+# -l: 链接库
