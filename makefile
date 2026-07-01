@@ -1,7 +1,8 @@
 CC := gcc
 log := Thirdparty/log/log.h Thirdparty/log/log.c
 json:= Thirdparty/cJSON/cJSON.h Thirdparty/cJSON/cJSON.c
-app_common := app/app_common.c
+app_common := app/app_common.c app/app_common.h
+app_message := app/app_message.c app/app_message.h
 
 CFLAGS := -g -O0 -Wall
 
@@ -17,6 +18,10 @@ cjson_test: Test/cJSON_test/cjson_test.c $(json) $(log)
 
 app_common_test: Test/app_common_test.c $(app_common) $(log)
 	-$(CC) $^ -o $@ -I app -I Thirdparty
+	-./$@
+	-rm $@
+app_message_test: Test/app_message_test.c $(app_message) $(app_common) $(log) $(json)
+	-$(CC) $(CFLAGS) $^ -o $@ -I app -I Thirdparty
 	-./$@
 	-rm $@
 # gcc -I 选项用于指定包含文件（header files）的搜索路径
