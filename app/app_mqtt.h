@@ -1,0 +1,31 @@
+#ifndef __APP_MQTT_H
+#define __APP_MQTT_H
+
+#define ADDRESS "tcp://192.168.159.1:1883"
+#define CLIENTID "b253ba38-daf6-4b37-984f-5d8fdc6a1cfb"
+#define TOPIC_PULL "remote_to_gateway" // 订阅的主题
+#define TOPIC_PUSH "gateway_to_remote" // 发送消息的主题
+#define QOS 1                          // 至少一次
+#define TIMEOUT 10000L                 // 超时时间
+
+/**
+ *@brief  MQTT初始化
+ */
+int app_mqtt_init(void);
+
+/**
+ * @brief  MQTT关闭
+ */
+void app_mqtt_close(void);
+
+/**
+ * @brief  MQTT消息发布
+ */
+int app_mqtt_send(char *json);
+
+/**
+ * @brief 注册接收处理接收到的消息的回调函数
+ */
+void app_mqtt_registerRecvCallback(int (*callback)(char *json));
+
+#endif /* __APP_MQTT_H */
