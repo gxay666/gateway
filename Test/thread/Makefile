@@ -19,3 +19,11 @@ concel_test:03_concel.c
 	-$(CC) $^ -o $@ 
 	-./$@
 	-rm $@
+race_test:04_race_condition.c
+	-$(CC) $^ -o $@
+	-./$@
+	-rm $@
+mutex_lock_test:04_mutex_lock.c
+	-$(CC) $^ -o $@
+	-./$@
+	-rm $@
