@@ -27,3 +27,7 @@ mutex_lock_test:04_mutex_lock.c
 	-$(CC) $^ -o $@
 	-./$@
 	-rm $@
+mqueue_test:05_mqueue_test.c
+	-$(CC) $^ -o $@
+	-./$@
+	-rm $@
