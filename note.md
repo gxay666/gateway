@@ -243,3 +243,194 @@ task.func(task.arg);   // 等价于 my_task(&some_data)
 int x = 42;            // 栈：自动分配/释放
 char *p = malloc(10);  // 堆：需手动 free(p)
 ```
+
+---
+
+## 10. 线程池 vs 裸创建多线程
+
+### 核心区别
+
+| | 裸创建多线程 | 线程池 |
+|------|-----------|--------|
+| 线程创建 | 每个任务一次 | 启动时一次，复用 |
+| 生命周期 | 任务结束线程即消亡 | 常驻，直到程序关闭 |
+| 任务调度 | 自己写同步逻辑 | 队列自动缓冲 |
+| 并发控制 | 无上限，可能线程爆炸 | 固定数量 |
+| 创建开销 | 每次 ~10~100μs + 8MB 栈 | 仅启动时一次 |
+
+### 直观类比
+
+- 裸创建：现雇现用现辞，每接一单聘一个人
+- 线程池：长期员工待命接单，队列自动缓冲，零招聘开销
+
+### 适用场景
+
+- 裸创建：线程数固定且少、任务明确（如 A 发 B 收）
+- 线程池：任务数量不可预知、高频提交（如 Web 服务器处理请求）
+
+---
+
+## 11. 双缓冲区（app_buffer）
+
+### 核心思想
+
+两个 `SubBuffer` 交替充当读/写缓冲区。读者操作一块、写者操作另一块，仅在交换时短暂冲突，实现读写分离高并发。
+
+### 数据结构
+
+```
+Buffer {
+    SubBuffer *sub_buffers[2];  // 两块缓冲区
+    int read_index;             // 当前读缓冲区索引
+    int write_index;            // 当前写缓冲区索引
+    read_lock + write_lock      // 独立的读写锁
+}
+SubBuffer { ptr, total_size, len }
+```
+
+### 工作流程
+
+```
+初始: read_index=0, write_index=1
+读者 ← [0]（空）    写者 → [1]（写入中）
+
+[0] 读空 → swap → 读者 ← [1]（有数据）  写者 → [0]（继续写）
+```
+
+### 为什么比单缓冲区好
+
+| | 单缓冲 | 双缓冲 |
+|------|--------|--------|
+| 读写关系 | 全程互斥 | 操作不同块，不冲突 |
+| 交换时 | 无 | 短暂冲突（仅 swap 瞬间） |
+
+### 关键设计
+
+- **锁分离**：read_lock / write_lock 独立，读写互不阻塞
+- **交换时机**：读缓冲区为空时由读者触发 swap，swap 期间持有 write_lock 阻止写者
+- **数据格式**：`[1字节长度][数据]`，memmove 消费后前移剩余数据，解决粘包
+
+---
+
+## 12. pthread_mutex_init
+
+### 作用
+
+初始化互斥锁，让锁从"未初始化"变为"可用"。必须先初始化才能使用 `lock`/`unlock`。
+
+```c
+int pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutex_attr_t *attr);
+// attr 传 NULL 使用默认属性（普通锁，非递归、非跨进程共享）
+```
+
+### 类比
+
+`init` = 装门，`lock` = 锁门，`unlock` = 开门。先装门再谈锁开。
+
+### 在 app_buffer.c 中的调用链
+
+```
+app_buffer_init  → init(read_lock) + init(write_lock)
+app_buffer_write → lock(write_lock) → 写数据 → unlock(write_lock)
+app_buffer_read  → lock(read_lock)  → 读数据 → unlock(read_lock)
+```
+
+### 第二参数 attr：锁属性
+
+四种类型：`NORMAL`（默认、重复 lock 死锁）、`ERRORCHECK`（重复 lock 报错）、`RECURSIVE`（同一线程可多次 lock 计数）、`DEFAULT`（未定义行为）。
+
+跨进程共享、优先级继承、健壮性等也可通过 attr 设置。传 `NULL` 即用默认，大多数场景够用。
+
+### 静态 vs 动态初始化
+
+```c
+// 静态：编译期初始化，不释放
+pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+// 动态：运行时初始化，需配对 destroy
+pthread_mutex_init(&lock, NULL);
+pthread_mutex_destroy(&lock);
+```
+
+---
+
+## 13. 指针类型选择 & unsigned char *ptr
+
+### 常见类型
+
+| 类型 | 场景 |
+|------|------|
+| `char *` | C 字符串（有 `\0`） |
+| `unsigned char *` | 原始字节/二进制缓冲区 |
+| `uint8_t *` | 同上，强调"就是 8 位无符号" |
+| `void *` | 不关心类型，只传地址 |
+
+### app_buffer 为何选 unsigned char *
+
+1. 语义明确：存的是二进制，不是字符串
+2. 避免符号问题：`char` 可能是 signed，存长度值 255 会变成 -1
+3. 标准惯例：网络/协议/缓冲区都用 `unsigned char *`
+
+> 文本用 `char *`，二进制用 `unsigned char *`，不在乎的用 `void *`。
+
+### sizeof 和结构体大小
+
+```c
+SubBuffer *sub_buffer = malloc(sizeof(SubBuffer));  // 分配 16 字节（64位系统）
+// sizeof(SubBuffer) = ptr(8B) + total_size(4B) + len(4B) = 16B
+```
+
+- `sizeof` 在编译期计算，不是函数调用
+- `SubBuffer` 本身是元数据（管在哪、多大、用了多少），真正的数据在 `ptr` 指向的另一块独立内存中
+
+---
+
+## 14. TLV 帧格式 & app_buffer_write
+
+缓冲区按 `[长度(1B)][数据(N B)]` 的帧格式连续打包多条消息：
+
+```c
+w_buffer->ptr[w_buffer->len] = data_len;              // 写 1 字节长度头
+memcpy(w_buffer->ptr + w_buffer->len + 1, data, data_len); // 紧接写数据
+w_buffer->len += data_len + 1;                        // 总长度 = 1字节头 + 数据
+```
+
+示例：先写 `"hello"`(5) 再写 `"world"`(5)：
+
+```
+[5][h][e][l][l][o][5][w][o][r][l][d]
+ ←消息1→           ←消息2→
+```
+
+读时反解：先读 1 字节得长度，按长度取数据，`memmove` 消费后前移余下内容。
+
+---
+
+## 15. swap_buffer：读写缓冲区交换
+
+```c
+pthread_mutex_lock(&buffer->write_lock);   // 阻止写者
+int temp = buffer->read_index;
+buffer->read_index = buffer->write_index;  // 交换索引
+buffer->write_index = temp;
+pthread_mutex_unlock(&buffer->write_lock);
+```
+
+交换时实际有双重保护：调用者 `app_buffer_read` 已持 `read_lock`（挡读者）+ swap 内持 `write_lock`（挡写者）。
+
+```
+交换前: read_index=0, write_index=1  → 读者读[0], 写者写[1]
+交换后: read_index=1, write_index=0  → 读者读[1]（刚写满）, 写者写[0]（刚读空）
+```
+
+---
+
+## 16. 阻塞等待的底层实现：futex
+
+`pthread_mutex_lock` 阻塞等待的本质：
+
+1. **快速路径**：用户态原子指令 `cmpxchg` 直接抢锁，不进入内核
+2. **慢速路径**（锁已被持）：调用 `futex(FUTEX_WAIT)` 陷入内核，当前线程被移出运行队列进入睡眠（`TASK_INTERRUPTIBLE`）
+3. **唤醒**：持锁者 `unlock` 时调用 `futex(FUTEX_WAKE)`，内核把等待者放回运行队列
+
+整个过程 CPU 零消耗（非忙等），靠内核调度器挂起/唤醒线程。
