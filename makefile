@@ -4,7 +4,7 @@ json:= Thirdparty/cJSON/cJSON.h Thirdparty/cJSON/cJSON.c
 app_common := app/app_common.c app/app_common.h
 app_message := app/app_message.c app/app_message.h
 app_mqtt := app/app_mqtt.c app/app_mqtt.h
-
+app_pool:=app/app_pool.h app/app_pool.c
 CFLAGS := -g -O0 -Wall
 
 log_test: Test/log_Test/log_test.c $(log)
@@ -33,7 +33,10 @@ app_mqtt_test: Test/app_mqtt_test.c $(app_mqtt) $(log)
 	-$(CC) $^ -o $@ -I app -I Thirdparty -lpaho-mqtt3c
 	-./$@
 	-rm $@
-
+app_pool_test: Test/app_pool_test.c $(app_pool) $(log)
+	-$(CC) $^ -o $@ -I app -I Thirdparty
+	-./$@
+	-rm $@
 # gcc -I 选项用于指定包含文件（header files）的搜索路径
 # $^: 所有依赖
 # $@：目标名
