@@ -535,3 +535,49 @@ test 中 buffer 12 字节，先写 5B 再写 6B，实际需要 6+7=13 字节，�
 ## 21. Makefile 大小写陷阱
 
 `-Ithirdparty`（小写 t）在 Linux 上找不到 `Thirdparty`（大写 T）目录，导致 `fatal error: log/log.h: 没有那个文件或目录`。Linux 文件名区分大小写。
+
+---
+
+## 22. FILE * vs fd（标准 I/O vs 系统调用）
+
+### 关系
+
+同一扇门的两把钥匙，都指向同一个底层 fd：
+
+```
+FILE *stdout  ──→ 内部 _fileno=1 ──→ STDOUT_FILENO ──→ 内核 → 屏幕
+```
+
+### 区别
+
+| | `FILE *` (stdio) | fd (unistd) |
+|------|------------------|-------------|
+| 头文件 | `<stdio.h>` | `<unistd.h>` |
+| 类型 | `FILE *` 指针 | `int` 整数 |
+| 函数 | `fprintf`、`fread`、`fgets` | `write`、`read` |
+| 缓冲 | **有用户态缓冲区** | 无缓冲，直接进内核 |
+| 跨平台 | C 标准库，跨平台 | POSIX，Unix/Linux 专用 |
+
+### 缓冲区的意义
+
+stdio 在用户态攒够数据后才调用一次 `write()`，减少系统调用次数：
+
+```c
+fprintf(stdout, "hello");  // 拷进缓冲区，未必真写
+fprintf(stdout, "world");  // 同上
+fflush(stdout);            // 现在才 write(1, ...)
+```
+
+fd 每次都是直接系统调用进内核，开销更大但实时。
+
+### 对应表
+
+| FILE * | fd | 设备 |
+|--------|-----|------|
+| `stdin` | `STDIN_FILENO` (0) | 键盘 |
+| `stdout` | `STDOUT_FILENO` (1) | 屏幕 |
+| `stderr` | `STDERR_FILENO` (2) | 屏幕（无缓冲，立刻输出） |
+
+### 为什么 perror/stderr 不用 stdout
+
+stderr 通常无缓冲，错误信息能立即显示，不会因为 stdout 的缓冲被延迟或混在正常输出中。
