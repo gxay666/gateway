@@ -1,0 +1,4 @@
+STDOUT_FILENO 输出内容
+stdin 输入内容: aaa
+stdout 输出内容
+STDIN_FILENO 输入内容: aaa

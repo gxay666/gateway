@@ -581,3 +581,42 @@ fd 每次都是直接系统调用进内核，开销更大但实时。
 ### 为什么 perror/stderr 不用 stdout
 
 stderr 通常无缓冲，错误信息能立即显示，不会因为 stdout 的缓冲被延迟或混在正常输出中。
+
+---
+
+## 23. 标准 I/O 重定向：close-then-open 实现
+
+### 原理：内核 fd 分配规则
+
+> **`open()` 永远返回当前最小的空闲 fd 编号。**
+
+### 三步实现
+
+```c
+close(STDERR_FILENO);                      // fd=2 空闲
+close(STDOUT_FILENO);                      // fd=1 空闲
+int fd1 = open("std.log", ...);            // 最小空闲=1 → stdout(fd=1)→std.log
+int fd2 = open("err.log", ...);            // 最小空闲=2 → stderr(fd=2)→err.log
+```
+
+不需要 `dup2`，先关再开即完成重定向。shell 的 `> file` 底层同理。
+
+### 推导 printf 最终去哪
+
+```
+printf → 走 stdout(C标准) → fd 必然是 1(POSIX) → fd=1 已被 open 接管线 → std.log
+```
+
+每一步都是硬性规定，结论确定。
+
+### 隐患
+
+若 `open("std.log")` 失败返回 -1，下一个 `open("err.log")` 会错误地拿到 fd=1。dup2 方式更安全。
+
+### 重定向前 vs 后
+
+| | 前 | 后 |
+|------|-----|-----|
+| stdout(1) | 屏幕 | std.log |
+| stderr(2) | 屏幕 | err.log |
+| stdin(0) | 键盘 | 键盘（未动） |
