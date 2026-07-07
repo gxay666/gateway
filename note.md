@@ -434,3 +434,104 @@ pthread_mutex_unlock(&buffer->write_lock);
 3. **唤醒**：持锁者 `unlock` 时调用 `futex(FUTEX_WAKE)`，内核把等待者放回运行队列
 
 整个过程 CPU 零消耗（非忙等），靠内核调度器挂起/唤醒线程。
+
+---
+
+## 17. 文件描述符（File Descriptor，fd）
+
+### 是什么
+
+一个**非负整数**，是进程打开文件（或资源）的索引。进程通过 fd 去操作文件，而不是直接操作内核数据结构。
+
+```
+用户程序               内核空间
+write(3, buf, n) ──→ 进程打开文件表[3] ──→ 系统级文件表 ──→ inode
+```
+
+### 默认的三个 fd
+
+| fd | 常量 | 指向 |
+|----|------|------|
+| 0 | `STDIN_FILENO` | 标准输入 |
+| 1 | `STDOUT_FILENO` | 标准输出 |
+| 2 | `STDERR_FILENO` | 标准错误 |
+
+### fd 能代表什么（一切皆文件）
+
+`open/creat`(文件) / `socket`(网络) / `pipe`(管道) / `mq_open`(消息队列) / `epoll_create`(epoll) / `timerfd_create`(定时器) —— 都通过 fd 统一操作。
+
+### 在你项目中的对比
+
+```c
+mqd_t mqd = mq_open(...);  // 消息队列描述符，如 fd=3
+int fd = open("a.txt", ...); // 文件描述符，如 fd=4
+// printf 底层 = write(1, buf, n)，fd=1=stdout
+```
+
+### 三个标准 fd
+
+| 宏 | 值 | 作用 |
+|----|-----|------|
+| `STDIN_FILENO` | 0 | 从键盘/管道读 |
+| `STDOUT_FILENO` | 1 | 向屏幕写正常结果 |
+| `STDERR_FILENO` | 2 | 向屏幕写错误信息 |
+
+分 1/2 是为了可分别重定向：`./app 2>error.log` 只收错误，`./app >out.txt 2>&1` 合并。
+
+---
+
+## 18. open() 系统调用
+
+```c
+int fd = open("love2.txt", O_CREAT | O_WRONLY | O_APPEND, 0664);
+//            路径         创建+只写+追加              权限
+```
+
+### 和 mq_open 结构一致
+
+POSIX 统一设计：`open(路径, 标志, 权限)` / `mq_open(名称, 标志, 权限, 属性)`
+
+### 标志位按位或原理
+
+```
+O_CREAT  = 0100 (bit 6)   三个标志占据不同 bit，互不冲突
+O_WRONLY = 0001 (bit 0)   内核逐位检查：if (flags & O_APPEND) ...
+O_APPEND = 2000 (bit 9)
+─────────────────────
+结果     = 2101
+```
+
+只有 `O_RDONLY`/`O_WRONLY`/`O_RDWR` 互斥（共享低 2 位），其余标志随意组合。
+
+### 权限 0664 为什么自己能写
+
+文件是你创建的 → owner 是你 → 内核只看 owner 权限（`6=rw-`），不看 other（`4=r--`）。`4` 限制的是"别人"。
+
+---
+
+## 19. read/write 为什么用 char buf[1024]
+
+- `char` 正好 1 字节，C 标准保证 `sizeof(char) == 1`
+- `read`/`write` 操作原始字节流，不关心文件内容类型
+- `char[]` = 连续 1024 字节的栈空间，天然适合当缓冲区
+
+`unsigned char buf[1024]` 语义更准确（二进制），`char` 是历史惯例。
+
+---
+
+## 20. app_buffer 溢出 Bug
+
+```c
+// 检查空间时忘了算 1 字节长度头
+if (data_len > total_size - len)     // 只比了数据，没算头 → 可能溢出 1 字节
+// 应改为
+if (1 + data_len > total_size - len) // 正确：数据 + 1 字节头
+```
+
+test 中 buffer 12 字节，先写 5B 再写 6B，实际需要 6+7=13 字节，检查漏掉长度头导致越界 1 字节。已修复。
+
+---
+
+## 21. Makefile 大小写陷阱
+
+`-Ithirdparty`（小写 t）在 Linux 上找不到 `Thirdparty`（大写 T）目录，导致 `fatal error: log/log.h: 没有那个文件或目录`。Linux 文件名区分大小写。
