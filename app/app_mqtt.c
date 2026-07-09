@@ -1,18 +1,49 @@
+/**
+ * @file app_mqtt.c
+ * @brief MQTT 客户端模块：负责与 MQTT 服务器建立连接、收发消息。
+ *
+ * 上行：本地设备数据 -> app_mqtt_send() 发布到 TOPIC_PUSH。
+ * 下行：服务器下发到 TOPIC_PULL -> msgarrvd() 回调 -> recv_callback 处理。
+ */
 #include "app_mqtt.h"
 #include "MQTTClient.h"
 #include "log/log.h"
 #include <string.h>
 
+/** @brief 发布消息时复用的消息结构体，初始化为默认值 */
 static MQTTClient_message pubmsg = MQTTClient_message_initializer;
 
+/** @brief 全局 MQTT 客户端句柄 */
 static MQTTClient client;
+/** @brief 连接参数，初始化为默认值 */
 static MQTTClient_connectOptions conn_opts = MQTTClient_connectOptions_initializer;
 
+/** @brief 上层注册的接收消息回调；为 NULL 时收到的消息被丢弃 */
 static int (*recv_callback)(char *json) = NULL;
+
+/**
+ * @brief 消息送达确认回调（QoS>0 时由 MQTT 库触发）。
+ *
+ * @param context 用户上下文，此处未使用。
+ * @param dt      本次投递的令牌。
+ */
 static void delivered(void *context, MQTTClient_deliveryToken dt)
 {
     log_debug("消息已送达");
 }
+
+/**
+ * @brief 消息到达回调：收到订阅主题的消息时由 MQTT 库调用。
+ *
+ * 将消息 payload 交给上层注册的 recv_callback 处理，处理完毕后
+ * 释放库分配的消息与主题名内存。
+ *
+ * @param context  用户上下文，此处未使用。
+ * @param topicName 主题名（由库分配，需 MQTTClient_free 释放）。
+ * @param topicLen  主题名长度。
+ * @param message   到达的消息（需 MQTTClient_freeMessage 释放）。
+ * @return int 返回 1 表示消息已被消费（库会移除该消息），返回 0 表示处理失败。
+ */
 // 返回0表示消息处理失败，返回1表示消息处理成功
 static int msgarrvd(void *context, char *topicName, int topicLen,
                     MQTTClient_message *message)
@@ -26,12 +57,24 @@ static int msgarrvd(void *context, char *topicName, int topicLen,
     MQTTClient_free(topicName);
     return res;
 }
+
+/**
+ * @brief 连接断开回调：与 MQTT 服务器的连接丢失时由库调用。
+ *
+ * @param context 用户上下文，此处未使用。
+ * @param cause   断开原因描述字符串。
+ */
 static void connlost(void *context, char *cause)
 {
     printf("\nConnection lost\n");
     printf("cause: %s\n", cause);
 }
 
+/**
+ * @brief 初始化 MQTT 客户端：创建、设置回调、连接服务器并订阅主题。
+ *
+ * @return int 成功返回 0，任一步骤失败返回 -1（失败时已清理已创建的资源）。
+ */
 int app_mqtt_init()
 {
     // 初始化MQTT客户端
@@ -66,6 +109,9 @@ int app_mqtt_init()
     return 0;
 }
 
+/**
+ * @brief 关闭 MQTT 客户端：断开连接并销毁客户端句柄。
+ */
 void app_mqtt_close()
 {
     // 断开连接
@@ -78,6 +124,12 @@ void app_mqtt_close()
     log_debug("MQTT关闭成功");
 }
 
+/**
+ * @brief 向 MQTT 服务器发布一条消息（发布到 TOPIC_PUSH）。
+ *
+ * @param json 待发布的消息内容（以 '\0' 结尾的字符串）。
+ * @return int 成功返回 0，发布失败返回 -1。
+ */
 int app_mqtt_send(char *json)
 {
     // 发布消息
@@ -94,6 +146,14 @@ int app_mqtt_send(char *json)
     return 0;
 }
 
+/**
+ * @brief 注册接收消息的回调函数。
+ *
+ * 收到订阅主题的消息时，msgarrvd() 会调用该回调并传入消息 payload。
+ * 回调约定：返回 0 表示处理成功，返回非 0 表示处理失败。
+ *
+ * @param callback 回调函数指针，参数为消息内容字符串。
+ */
 void app_mqtt_registerRecvCallback(int (*callback)(char *json))
 {
     // 注册接收回调函数

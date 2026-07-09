@@ -448,6 +448,17 @@ pthread_mutex_unlock(&buffer->write_lock);
 write(3, buf, n) ──→ 进程打开文件表[3] ──→ 系统级文件表 ──→ inode
 ```
 
+### 作用（4 点）
+
+| 作用 | 说明 |
+|------|------|
+| 身份标识 | 每次 open/socket/mq_open 分配一个 fd，代表一次打开；同文件开两次得两个独立 fd |
+| 操作入口 | read/write/close 靠 fd 定位目标，不用反复传路径 |
+| 统一抽象 | 文件/设备/socket/管道/消息队列都封装成 fd，共用 read/write 接口（一切皆文件） |
+| 可重定向 | fd 只是索引，指向谁可换 → `./app > out.txt` 把 fd=1 从屏幕改到文件 |
+
+一句话：fd 是用户态和内核态之间的"提货单"——你报号，内核找出对应文件对象干活。
+
 ### 默认的三个 fd
 
 | fd | 常量 | 指向 |
@@ -620,3 +631,54 @@ printf → 走 stdout(C标准) → fd 必然是 1(POSIX) → fd=1 已被 open �
 | stdout(1) | 屏幕 | std.log |
 | stderr(2) | 屏幕 | err.log |
 | stdin(0) | 键盘 | 键盘（未动） |
+
+---
+
+## 24. #define _GNU_SOURCE 启用了谁
+
+### 作用
+
+一次性打开 glibc 的**全部特性开关**，等价于同时定义了 `_POSIX_C_SOURCE`、`_XOPEN_SOURCE`、`_BSD_SOURCE`/`_DEFAULT_SOURCE`、`_SVID_SOURCE` 以及 GNU 私有扩展。启用后 glibc 头文件才会暴露这些"非纯 ISO C"函数的声明。
+
+### 在 app_device.c 中具体为谁
+
+| 函数 | 位置 | 需要的特性宏 |
+|------|------|------------|
+| `usleep` | write_task_func | `_DEFAULT_SOURCE`/`_BSD_SOURCE` 或 `_XOPEN_SOURCE>=500`（**主要原因**） |
+| `pthread_create` / `pthread_cancel` | app_device_start / destroy | `_POSIX_C_SOURCE` |
+| `open` / `O_RDWR` | app_device_init | POSIX 文件接口 |
+
+### 不定义的后果
+
+出现 `implicit declaration of function 'usleep'` 警告；64 位平台上隐式声明还可能因返回值/指针被当作 int 截断而埋隐患。
+
+### 关键：必须放在所有 #include 之前
+
+头文件根据"当前已定义的特性宏"决定要不要暴露声明。若 `_GNU_SOURCE` 写在 `#include` 之后，头文件已经处理完毕，定义就失效了（同 note 第 1 节 `gettid` 隐式声明的坑）。app_device.c 第 1 行正是正确写法。
+
+---
+
+## 25. open(filename, O_RDWR) 返回什么
+
+### 返回值：int 类型的文件描述符（fd）
+
+| 情况 | 返回值 | 说明 |
+|------|--------|------|
+| 成功 | **≥ 0 的整数** | 当前最小空闲 fd（3、4…），供 read/write/close 使用 |
+| 失败 | **-1** | 同时设置 errno（文件不存在、无权限等） |
+
+### 本项目用法
+
+```c
+device->fd = open(filename, O_RDWR);  // O_RDWR=读写打开已存在文件，无 O_CREAT
+```
+
+拿到的 fd 用于 `read(device->fd,...)`、`write(device->fd,...)`、`close(device->fd)`。
+
+### ⚠️ 隐患：未检查返回值
+
+打开失败时 `device->fd = -1` 被当正常 fd 继续用，之后 read/write(-1) 全部失败。应补：
+
+```c
+if (device->fd == -1) { log_error("打开设备文件失败"); free(device); return NULL; }
+```
