@@ -1124,3 +1124,88 @@ if (was) { return; }       // 再判断 —— 杜绝窗口
 ```
 
 严格多线程安全还需 `pthread_mutex`，但先设后判比先判后设可靠得多。
+
+---
+
+## 36. 线程池模块原理（app_pool.c）
+
+### 核心：N 个常驻工作线程 + 一个 POSIX 消息队列
+
+```
+生产者（任何线程）                         消费者（N 个工作线程）
+     │                                           │
+     │ app_pool_registerTask(func, arg)           │
+     │   → Task{func, arg}                        │
+     │   → mq_send(mq, &task) ─────→ 消息队列 ←── mq_receive(mq, &task)
+     │                                           │
+     │                                           │ task.func(task.arg)
+     │                                           │ 执行完毕 → 回去等下一单
+```
+
+### Task 结构体：把"要干什么"打包
+
+```c
+typedef struct {
+    void *(*func)(void *);  // 函数指针
+    void *arg;              // 参数
+} Task;
+```
+
+生产者指定执行哪个函数+传什么参数，线程不管内容只管调用。
+
+### POSIX 消息队列：任务缓冲管道
+
+```c
+mqd_t mq = mq_open("/app_pool_mq", O_CREAT | O_RDWR, 0666, &attr);
+mq_send(mq, &task, sizeof(Task), 0);                    // 入队（生产者）
+mq_receive(mq, &task, sizeof(Task), NULL);              // 出队（消费者，阻塞）
+```
+
+`mq_receive` 队列空时自动阻塞，不占 CPU；`mq_send` 后内核自动唤醒一个等待线程。
+
+### 工作线程：死循环内阻塞等任务
+
+```c
+static void *thread_func(void *arg) {
+    Task task;
+    while (1) {
+        mq_receive(mq, &task, sizeof(Task), NULL);  // 没任务就阻塞睡觉
+        task.func(task.arg);                        // 有任务就执行
+    }
+}
+```
+
+N 个线程共享同一个 `mq`，内核调度：谁先从 `mq_receive` 醒来谁领走任务。
+
+### 完整生命周期
+
+```
+app_pool_init(4)
+  ├── mq_open("/app_pool_mq")    ← 创建消息队列
+  ├── pthread_create × 4        ← 创建 4 个工作线程（都阻塞在 mq_receive）
+  └── return 0
+
+... 运行中 ...
+app_pool_registerTask(func, arg) → mq_send → 内核唤醒某个线程执行
+
+app_pool_close()
+  ├── pthread_cancel × 4 + join  ← 取消等待
+  ├── mq_close + mq_unlink       ← 关闭删除队列
+  └── free(threads)
+```
+
+### 为什么用消息队列而非自己写锁+链表
+
+| | 自己写 mutex+cond | 用 POSIX mq |
+|------|-------------------|------------|
+| 同步代码量 | 几十行 | 一行 mq_send + 一行 mq_receive |
+| 阻塞等待 | 手动 cond_wait | mq_receive 自动阻塞 |
+| 唤醒 | 手动 cond_signal | 内核自动唤醒 |
+
+### 与每任务创建线程的对比
+
+| | 每任务创建线程 | 线程池 |
+|------|-------------|--------|
+| 线程数 | 不可控，可能爆炸 | 固定 N 个 |
+| 创建开销 | 每次 10~100μs + 8MB 栈 | 零（启动时一次性） |
+| 上下文切换 | 线程越多越频繁 | 平稳可控 |

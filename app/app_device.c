@@ -53,12 +53,12 @@ Device *app_device_init(char *filename)
  * 从上行缓冲区取出一帧数据，转换为 JSON 后发布到 MQTT 服务器。
  *
  * @param arg 线程池传入的参数（此处未使用，直接访问全局 device）。
- * @return int 成功返回 0，失败返回 -1。
+ * @return void* 成功返回 NULL，失败返回 NULL（返回值被线程池丢弃，仅匹配签名）。
  */
 /**
  * 发送消息的任务函数 =》 由线程池线程在分线程执行
  */
-static int send_task_func(void *arg)
+static void *send_task_func(void *arg)
 {
     // Device *device = (Device *)arg;
     // 从上行缓冲区读取一帧数据（也就是字符数组消息）
@@ -68,26 +68,26 @@ static int send_task_func(void *arg)
     if (data_len == -1)
     {
         log_error("从上行缓冲区读取数据失败");
-        return -1;
+        return NULL;
     }
     // 将字符数组消息转换为 JSON 消息
     char *json = app_message_charsToJson(read_buf, data_len);
     if (json == NULL)
     {
         log_error("字符数组消息转换为 JSON 消息失败");
-        return -1;
+        return NULL;
     }
     // 发送消息到 MQTT 服务器
     int result = app_mqtt_send(json);
     if (result == -1)
     {
         log_error("发送消息到 MQTT 服务器失败");
-        return -1;
+        return NULL;
     }
     log_debug("发送消息到 MQTT 服务器成功: %s", json);
     // 释放内存
     free(json);
-    return 0;
+    return NULL;
 }
 /**
  * @brief 不断读取设备文件的线程函数。
@@ -128,12 +128,12 @@ static void *read_thread_func(void *arg)
  * 并限制两次写入间隔不小于 200ms。
  *
  * @param arg 线程池传入的参数（此处未使用，直接访问全局 device）。
- * @return int 成功返回 0，失败返回 -1。
+ * @return void* 成功返回 NULL，失败返回 NULL（返回值被线程池丢弃，仅匹配签名）。
  */
 /**
  * 向设备文件写入数据的任务函数 =》 由线程池线程在分线程执行
  */
-static int write_task_func(void *arg)
+static void *write_task_func(void *arg)
 {
     // Device *device = (Device *)arg;
     // 从下行缓冲区读取一帧数据（也就是字符数组消息）
@@ -143,7 +143,7 @@ static int write_task_func(void *arg)
     if (msg_len == -1)
     {
         log_error("从下行缓冲区读取数据失败");
-        return -1;
+        return NULL;
     }
     // 对消息数据进行写前处理
     if (device->pre_write)
@@ -152,7 +152,7 @@ static int write_task_func(void *arg)
         if (msg_len == -1)
         {
             log_error("消息数据写前处理失败");
-            return -1;
+            return NULL;
         }
     }
     // 限制两次写入间隔时间不能小于 200ms
@@ -166,12 +166,12 @@ static int write_task_func(void *arg)
     if (write_len != msg_len)
     {
         log_error("向设备文件写入数据失败");
-        return -1;
+        return NULL;
     }
     log_debug("向设备文件写入数据成功: %.*s", msg_len, chars_msg);
     // 更新最后写入时间
     device->last_write_time = app_common_getCurrentTime();
-    return 0;
+    return NULL;
 }
 /**
  * @brief 设备接收远程消息的回调函数。
@@ -221,6 +221,7 @@ int app_device_start()
         return 0;
     }
     device->is_running = 1; // 设置设备为运行状态
+    log_debug("设备启动成功");
     // 启动读设备文件的线程
     pthread_create(&device->read_thread, NULL, read_thread_func, NULL);
     // 注册接收远程消息的回调处理函数

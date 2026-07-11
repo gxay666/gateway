@@ -1,4 +1,5 @@
 #include "app_pool.h"
+#include "log/log.h"
 #include <mqueue.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,7 @@ int app_pool_init(int size)
     {
         pthread_create(&threads[i], NULL, thread_func, NULL);
     }
+    log_debug("线程池初始化成功");
     return 0;
 }
 int app_pool_close()
