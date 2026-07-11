@@ -682,3 +682,445 @@ device->fd = open(filename, O_RDWR);  // O_RDWR=读写打开已存在文件，�
 ```c
 if (device->fd == -1) { log_error("打开设备文件失败"); free(device); return NULL; }
 ```
+
+---
+
+## 26. post_read / pre_write 钩子机制
+
+### 类型定义
+
+```c
+int (*post_read)(char *data, int len); // 读后处理：原始数据 → 字符数组消息
+int (*pre_write)(char *data, int len); // 写前处理：字符数组消息 → 设备需要的格式
+```
+
+### 两个钩子的完整性对比
+
+| | post_read（读后处理） | pre_write（写前处理） |
+|------|------|------|
+| 调用时机 | read() 读到数据之后 | 从下行缓冲区取出消息之后 |
+| 所在函数 | read_thread_func | write_task_func |
+| 写入目标 | up_buffer（上行缓冲区） | device->fd（设备文件） |
+| 数据流 | 设备 → up_buffer 之前 | down_buffer → 设备之前 |
+| 当前状态 | ⚠️ 始终为 NULL | ⚠️ 始终为 NULL |
+
+### 关键代码行解析
+
+```c
+// 第一关：短路求值
+if (len > 0 && device->post_read)   // len>0 为假 → post_read 不被计算，防空解引用
+    len = device->post_read(buffer, len);  // 返回值覆盖原长度
+// 第二关
+if (len > 0)                        // 检查新长度，勾子若返回 0 则丢弃数据
+    app_buffer_write(...);
+```
+
+### `len > 0` 两重作用
+
+| 位置 | 作用 |
+|------|------|
+| `&&` 前面的 `len > 0` | read() 返回 -1（出错）或 0（EOF）时短路，不触发钩子 |
+| `if` 后面的 `len > 0` | 钩子处理后可能返回 0（丢弃数据），阻止写入上行缓冲区 |
+
+### `len = device->post_read(buffer, len)` 为何覆盖
+
+钩子可能做的事情决定了新长度：
+
+| 操作 | len 变化 |
+|------|----------|
+| 解帧/去协议头 | 变小（原始帧含起始符、校验等） |
+| 解压缩 | 变大 |
+| 校验和不通过 | 返回 0（丢弃） |
+| 透传 | 不变 |
+
+### 当前：两个钩子都无人挂载
+
+整个项目中：
+- `app_device_init` 初始化为 `NULL`（第 46、47 行）
+- **没有任何 `.c` 文件向 `post_read` / `pre_write` 赋值**
+- `if (device->post_read)` 和 `if (device->pre_write)` 永远为假，钩子体从未执行
+
+### 设计意图：预留扩展点
+
+外部模块应在 `init` 之后、`start` 之前挂载处理函数：
+
+```c
+Device *dev = app_device_init("/dev/ttyUSB0");
+dev->post_read = my_protocol_parse;   // 把我自己的解帧函数挂上去
+dev->pre_write = my_protocol_pack;    // 把我自己的封帧函数挂上去
+app_device_start();
+```
+
+---
+
+## 27. 上行缓冲区与下行缓冲区
+
+### 一句话区分
+
+| 缓冲区 | 方向 | 数据流 |
+|--------|------|--------|
+| **up_buffer（上行）** | 设备 → 云端 | 设备文件 → 读线程写入 → 线程池取出 → MQTT 发布 |
+| **down_buffer（下行）** | 云端 → 设备 | MQTT 收到 → receive_msg_callback 写入 → 线程池取出 → write() 写回 |
+
+### 两条管道详细拆解
+
+**上行管道：**
+```
+设备文件 ──read()──→ [post_read 钩子] ──write()──→ up_buffer ──read()──→ 线程池 ──→ MQTT ──→ 云端
+        读线程(生产者)                          双缓冲区        send_task_func(消费者)
+```
+
+**下行管道：**
+```
+云端 ──→ MQTT ──→ msgarrvd ──→ receive_msg_callback ──write()──→ down_buffer ──read()──→ 线程池 ──write()──→ 设备文件
+                                MQTT回调(生产者)               双缓冲区          write_task_func(消费者)
+```
+
+**端到端完整环路：**
+```
+设备 ←──read/write──→ [post_read/pre_write] ←──→ up_buffer/down_buffer ←──→ 线程池 ←──→ MQTT ←──→ 云端
+```
+
+### 为什么需要缓冲区：解耦生产与消费
+
+生产者（读线程/MQTT回调）和消费者（线程池任务）速度不匹配：
+
+| 场景 | 无缓冲区 | 有缓冲区 |
+|------|----------|----------|
+| 设备 10ms 吐一帧，MQTT 网速慢 200ms | 读线程阻塞等网络 → 下一帧没人读 → 设备丢数据 | 读线程写完 buffer 立刻返回继续读设备 |
+| 云端同时下推 5 条消息 | receive_msg_callback 里串行 write → 慢 | 快写进 down_buffer，线程池慢慢写 |
+
+核心价值：**生产者不用等消费者，各自按自己的节奏跑。**（底层双缓冲区机制见 note 第 11 节）
+
+---
+
+## 28. usleep
+
+### 作用
+
+让当前线程**睡眠微秒级**，挂起不占 CPU，到期后内核将其放回运行队列。
+
+```c
+#include <unistd.h>
+int usleep(useconds_t usec);  // usec: 微秒数（1秒=1,000,000μs）
+```
+
+| 返回值 | 含义 |
+|--------|------|
+| 0 | 成功休眠指定时间 |
+| -1 | 出错（设 errno） |
+
+### 项目中的用法（app_device.c:162）
+
+```c
+long distance = app_common_getCurrentTime() - device->last_write_time;
+if (distance < 200)
+    usleep(200000 - distance * 1000);
+//  distance 单位 ms，*1000 转 μs，200000μs=200ms
+//  距上次写不到 200ms → 补足差额后再写设备
+```
+
+目的：**限流**——防止向串口/外设写太快导致设备端缓冲区溢出丢数据。
+
+### usleep vs sleep vs nanosleep
+
+| | usleep | sleep | nanosleep |
+|------|--------|-------|-----------|
+| 精度 | 微秒 | 秒 | 纳秒 |
+| 示例 | `usleep(150000)` = 150ms | `sleep(1)` = 1s | `req.tv_nsec = 50000000` = 50ms |
+| 头文件 | `<unistd.h>` | `<unistd.h>` | `<time.h>` |
+| 标准 | POSIX.1-2008 已标记过时 | C 标准 | POSIX 推荐替代品 |
+| 信号打断 | 可能提前返回，剩余时间丢失 | 同左 | 支持 `rem` 获取剩余时间 |
+
+### nanosleep 详解
+
+```c
+#include <time.h>
+int nanosleep(const struct timespec *req, struct timespec *rem);
+
+struct timespec { time_t tv_sec; long tv_nsec; }; // 秒 + 纳秒(0~999,999,999)
+```
+
+| 参数 | 含义 |
+|------|------|
+| `req` | 指定睡眠时长 |
+| `rem` | 被信号打断时写回剩余时间；不需要续睡可传 NULL |
+
+核心优势：`usleep` 被打断后剩余时间丢了；`nanosleep` 用 `rem` 记录下来，可续睡：
+
+```c
+struct timespec req = {0, 50000000}, rem;              // 50ms
+while (nanosleep(&req, &rem) == -1 && errno == EINTR)  // 被信号打断
+    req = rem;                                          // 用剩余时间继续睡
+```
+
+### 项目中的等价替换
+
+```c
+// 原来：
+usleep(200000 - distance * 1000);
+// 等价 nanosleep：
+struct timespec req = { .tv_sec = 0, .tv_nsec = (200 - distance) * 1000000L };
+nanosleep(&req, NULL);
+```
+
+嵌入式/小项目 `usleep` 够用；严谨场景应换 `nanosleep`。
+
+---
+
+## 29. STM32 delay vs Linux sleep
+
+### STM32 常见 delay
+
+| 函数 | 来源 | 精度 | 实现 |
+|------|------|------|------|
+| `HAL_Delay(n)` | HAL 库 | 毫秒 | SysTick 中断递增 `uwTick`，while 自旋等到达目标值 |
+| `delay_us(n)` / `delay_ms(n)` | 正点原子/自写 | 微秒 | DWT 周期计数器或 SysTick 忙等 |
+| `vTaskDelay(n)` / `osDelay(n)` | FreeRTOS / CMSIS-RTOS | tick | 任务挂起，让出 CPU 给其他任务 |
+
+### 根本区别
+
+| | STM32 裸机 | Linux |
+|------|-----------|-------|
+| 底层机制 | **忙等**——CPU 空转循环数周期 | **睡眠**——内核把线程移出运行队列 |
+| CPU 占用 | 100%（裸机就一个核全给它了） | 0%（线程挂起，CPU 干别的事） |
+| 精度来源 | 硬件定时器 / SysTick / DWT | 内核 hrtimer |
+| 典型调用 | `HAL_Delay(500)` | `usleep(500000)` / `nanosleep()` |
+
+### 命名差异
+
+STM32 上叫 `delay`（延时），Linux 上叫 `sleep`（睡眠）。目的相同（暂停一段时间），实现完全不同——裸机靠忙等死循环数时钟，Linux 靠内核调度挂起线程。
+
+---
+
+## 30. 设备文件是什么
+
+### 概念
+
+Linux 把物理设备抽象成文件，程序用普通文件操作（open/read/write/close）就能与硬件通信：
+
+```
+物理世界:  STM32 板子 ──串口线──→ 电脑 USB 口
+                              ↓
+Linux 抽象:              /dev/ttyUSB0   ← "设备文件"
+                              ↓
+程序:         open("/dev/ttyUSB0") → read/write → 与设备通信
+```
+
+### 项目中的用
+
+[app_device.h:11](app/app_device.h#L11)：`char *filename`，调用者传什么就开什么：
+
+| 文件路径 | 含义 |
+|----------|------|
+| `/dev/ttyUSB0` | USB 转串口（最常见） |
+| `/dev/ttyS0` | 原生串口 |
+| `/tmp/device.fifo` | 命名管道（测试用） |
+| `test.dat` | 普通文件（开发调试用） |
+
+### STM32 vs Linux 对比
+
+| STM32 | Linux 网关 |
+|-------|-----------|
+| 读 `USART1->DR` 寄存器 | `read(device->fd, buffer, ...)` |
+| 写 `USART1->DR` 寄存器 | `write(device->fd, buffer, ...)` |
+| `USART_Init()` | `open("/dev/ttyUSB0", O_RDWR)` |
+| `USART_DeInit()` | `close(device->fd)` |
+
+STM32 操作外设靠读/写寄存器，Linux 操作外设靠读/写设备文件。
+
+---
+
+## 31. write() 返回值
+
+```c
+#include <unistd.h>
+ssize_t write(int fd, const void *buf, size_t count);
+```
+
+| 情况 | 返回值 | 项目检查方式 |
+|------|--------|-------------|
+| 完全写入 | `== count` | `write_len == msg_len` ✓ |
+| 短写 | `> 0 && < count` | `write_len != msg_len` → 报错 |
+| 失败 | `-1` | `write_len != msg_len` → 报错 |
+
+### 项目用法（app_device.c:165）
+
+```c
+int write_len = write(device->fd, chars_msg, msg_len);
+if (write_len != msg_len) { /* 短写或失败一律报错 */ }
+```
+
+短写（如期望 128B 只写了 64B）理论上可补写，但设备文件短写概率很低，当前写法够用。
+
+---
+
+## 32. receive_msg_callback、send_task_func、write_task_func 三者关系
+
+### 两条独立数据管道
+
+```
+上行（设备→云端）:
+  读线程 → up_buffer → 线程池执行 send_task_func → MQTT → 云端
+
+下行（云端→设备）:
+  云端 → MQTT → receive_msg_callback → down_buffer → 线程池执行 write_task_func → 设备
+```
+
+### 各自身份
+
+| 函数 | 管道 | 角色 | 执行位置 |
+|------|------|------|----------|
+| `send_task_func` | 上行 | 消费者 | 线程池工作线程 |
+| `receive_msg_callback` | 下行 | 入口/生产者 | MQTT 库回调线程 |
+| `write_task_func` | 下行 | 消费者 | 线程池工作线程 |
+
+### 谁注册谁
+
+```
+read_thread_func → app_pool_registerTask(send_task_func)     ← 上行任务发起
+receive_msg_callback → app_pool_registerTask(write_task_func) ← 下行任务发起
+```
+
+### receive_msg_callback 详细调用链
+
+```
+云端下发 → MQTT 库线程 → msgarrvd() → recv_callback(json) = receive_msg_callback
+                                                          │
+                                          jsonToChars → 写入 down_buffer
+                                          app_pool_registerTask(write_task_func)
+                                          return 0; // 快速返回，不阻塞
+```
+
+设计要点：
+- 只做转发不做事（真正 write 留给 write_task_func）
+- 快速返回不阻塞 MQTT 回调线程
+- 对 MQTT 模块隐藏设备细节（依赖倒置）
+
+### 三者从不直接互调
+
+通过 **两个缓冲区 + 线程池** 解耦，生产者不关心消费者是谁，各自独立运行。
+
+---
+
+## 33. read_thread 读线程
+
+### 创建与关闭
+
+[app_device.c:225](app/app_device.c#L225)：`pthread_create(&device->read_thread, NULL, read_thread_func, NULL)`
+
+[app_device.c:241](app/app_device.c#L241)：`pthread_cancel(device->read_thread)`（关闭时）
+
+### 工作流程
+
+```c
+static void *read_thread_func(void *arg) {
+    while (device->is_running) {                    // 循环直到 is_running=0
+        char buffer[128];
+        int len = read(device->fd, buffer, ...);    // 阻塞等待设备吐数据
+        if (len > 0 && device->post_read)           // 有钩子 → 加工
+            len = device->post_read(buffer, len);
+        if (len > 0) {
+            app_buffer_write(device->up_buffer, ...);// 写入上行缓冲区
+            app_pool_registerTask(send_task_func);  // 投递发送任务给线程池
+        }
+    }
+}
+```
+
+### 关键特点
+
+- `read()` 是阻塞的，平时睡着，设备吐数据才醒，CPU 占用几乎为 0
+- 它只负责"读 + 入队"，不负责发 MQTT（快活自己干，慢活丢给线程池）
+- 退出方式：`is_running=0` + `close(fd)` 让阻塞的 read 出错返回
+
+---
+
+## 34. send_task_func 与 write_task_func（分线程任务函数）
+
+### 它们不是线程，只是被线程池调用的普通函数
+
+| | read_thread_func | send_task_func / write_task_func |
+|------|-----------------|----------------------------------|
+| 结构 | `while(1)` 死循环 | 一次性函数，执行完就 return |
+| 生命周期 | 一直运行直到被取消 | 每次调用存活几毫秒 |
+| 创建方式 | `pthread_create` | 打包成 `Task`，扔进线程池 |
+| 身份 | **线程函数** | **普通任务函数** |
+
+### 不需要 pthread_create 的原因
+
+线程池在 `app_pool_init` 里早已创建好 N 个工作线程，它们循环调用 `mq_receive` 阻塞等任务：
+
+```c
+// 线程池工作线程（app_pool.c）
+static void *thread_func(void *arg) {
+    while (1) {
+        mq_receive(mq, &task, ...);   // 阻塞等 Task
+        task.func(task.arg);          // ← send_task_func 或 write_task_func 在这里被调用
+    }
+}
+```
+
+`send_task_func` / `write_task_func` 寄生在这些已有线程上，被调用、执行完、返回，工作线程继续回去 `mq_receive` 等下一单。
+
+### 上行任务函数 send_task_func
+
+```c
+static int send_task_func(void *arg) {
+    // ① 从 up_buffer 取一帧 → ② 字节转 JSON → ③ mqtt_send → ④ free
+}
+```
+
+### 下行任务函数 write_task_func
+
+```c
+static int write_task_func(void *arg) {
+    // ① 从 down_buffer 取一帧 → ② pre_write 钩子 → ③ usleep 补足 200ms → ④ write(设备)
+}
+```
+
+### 各线程总结
+
+```
+pthread_create 只发生两次：
+  app_pool_init:    创建 N 个工作线程（寄生 send_task_func / write_task_func）
+  app_device_start: 创建 1 个读线程（运行 read_thread_func）
+
+整个 app_device.c 里：
+  1 个线程函数:   read_thread_func（有 while 循环，需 pthread_create）
+  2 个任务函数:   send_task_func、write_task_func（一次性，被线程池调用）
+  3 个回调函数:   delivered、msgarrvd、connlost、receive_msg_callback
+```
+
+---
+
+## 35. is_running 竞态与先设后判
+
+### 当前代码顺序（正确）
+
+```c
+device->is_running = 1;                            // 先设标志
+pthread_create(&device->read_thread, NULL, ...);    // 再创线程
+```
+
+如果颠倒：新线程起来发现 `is_running==0`，`while` 直接跳过，线程瞬间死亡。
+
+### 防重入问题
+
+当前 `app_device_start` 先判后设，存在 TOCTOU 窗口——两个线程同时调 start 可能两次创建线程：
+
+```c
+// 当前：
+if (device->is_running == 1) { ... return; }  // 先判
+device->is_running = 1;                        // 后设 ← 窗口
+```
+
+改良为**先设后判**：
+
+```c
+int was = device->is_running;
+device->is_running = 1;    // 先占位
+if (was) { return; }       // 再判断 —— 杜绝窗口
+```
+
+严格多线程安全还需 `pthread_mutex`，但先设后判比先判后设可靠得多。

@@ -98,9 +98,6 @@ static int send_task_func(void *arg)
  * @param arg 线程参数（此处未使用）。
  * @return void* 恒返回 NULL。
  */
-/**
- * 不断读取设备文件的线程函数
- */
 static void *read_thread_func(void *arg)
 {
     while (device->is_running)
