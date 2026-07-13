@@ -4,8 +4,7 @@
 typedef struct
 {
     void *(*func)(void *); // 任务函数
-    void *arg;
-    // 任务参数
+    void *arg;             // 任务参数
 } Task;
 /**
  * @brief 初始化线程池(同时创建消息队列)

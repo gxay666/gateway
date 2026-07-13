@@ -7,6 +7,7 @@ app_mqtt := app/app_mqtt.c app/app_mqtt.h
 app_pool:=app/app_pool.h app/app_pool.c
 app_buffer := app/app_buffer.h app/app_buffer.c
 app_device := app/app_device.h app/app_device.c
+app_bt := app/app_bt.h app/app_bt.c
 CFLAGS := -g -O0 -Wall
 
 log_test: Test/log_Test/log_test.c $(log)
@@ -43,7 +44,7 @@ app_buffer_test: Test/app_buffer_test.c $(app_buffer) $(log)
 	-$(CC) $^ -o $@ -IThirdparty -Iapp
 	-./$@
 	-rm $@
-app_device_test: Test/app_device_test.c $(app_device) $(log) $(app_buffer) $(app_pool) $(app_message) $(json) $(app_common) $(app_mqtt)
+app_device_test: Test/app_device_test.c $(app_device) $(log) $(app_buffer) $(app_pool) $(app_message) $(json) $(app_common) $(app_mqtt) $(app_bt)
 	-$(CC) $^ -o $@ -IThirdparty -Iapp -lpaho-mqtt3c
 	-./$@
 	-rm $@

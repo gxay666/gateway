@@ -1209,3 +1209,372 @@ app_pool_close()
 | 线程数 | 不可控，可能爆炸 | 固定 N 个 |
 | 创建开销 | 每次 10~100μs + 8MB 栈 | 零（启动时一次性） |
 | 上下文切换 | 线程越多越频繁 | 平稳可控 |
+
+---
+
+## 37. Task、app_pool_registerTask、thread_func 三者关系
+
+### 一句话
+
+**Task 是信封，app_pool_registerTask 是寄信人（生产者），thread_func 是收信人（消费者）。**
+
+### 图解
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                        Task（消息载体）                           │
+│  ┌──────────────────────────────────────────┐                   │
+│  │ void *(*func)(void *)  ← 要执行的函数指针  │                   │
+│  │ void *arg              ← 传给函数的参数    │                   │
+│  └──────────────────────────────────────────┘                   │
+│           ↑ 打包                                ↓ 拆包执行        │
+│  app_pool_registerTask()                   thread_func()         │
+│  ┌────────────────────┐              ┌──────────────────────┐    │
+│  │ Task task;         │  ──mq_send→  │ Task task;           │    │
+│  │ task.func = func;  │  [消息队列]   │ mq_receive(&task);   │    │
+│  │ task.arg = argv;   │              │ task.func(task.arg); │    │
+│  └────────────────────┘              └──────────────────────┘    │
+│      生产者（调用方）                   消费者（线程池中的线程）    │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+### 各自角色
+
+| 组件 | 身份 | 职责 |
+|------|------|------|
+| `Task` | 数据结构 | 把"干什么"（函数指针）和"用什么干"（参数）打包在一起 |
+| `app_pool_registerTask` | 生产者 | 接收 func+arg → 填入 Task → `mq_send` 入队 |
+| `thread_func` | 消费者 | `while(1)` 循环 → `mq_receive` 阻塞取 Task → 调用 `task.func(task.arg)` 执行 |
+
+### thread_func 在哪里被使用
+
+只在 `app_pool_init()` 的 `pthread_create(&threads[i], NULL, thread_func, NULL)` 中作为线程入口函数传入，`static` 限定文件内可见，外部无法引用。
+
+### app_pool_registerTask 在哪里被调用
+
+| 文件 | 行号 | 投递的任务 |
+|------|------|-----------|
+| `app_device.c:119` | `app_pool_registerTask(send_task_func, device)` | 上行：从 up_buffer 取数据 → MQTT 发布 |
+| `app_device.c:208` | `app_pool_registerTask(write_task_func, device)` | 下行：从 down_buffer 取数据 → write 到设备 |
+| `Test/app_pool_test.c:21` | `app_pool_registerTask(task_func, name)` | 测试：打印任务名和线程 ID |
+
+---
+
+## 38. mq_unlink 资源泄漏 Bug
+
+### 问题代码（app_pool.c:39-43）
+
+```c
+threads = (pthread_t *)malloc(sizeof(pthread_t) * size);
+if (threads == NULL)
+{
+    perror("malloc");
+    mq_unlink(MQ_NAME);   // ❌ 只删名字，没关描述符
+    return -1;
+}
+```
+
+### 原因
+
+`mq_unlink` 只是从系统中移除消息队列的名字，但此前 `mq_open` 返回的描述符 `mq` 仍然被进程持有。消息队列真正的销毁要等到**所有打开该队列的进程都 `mq_close` 之后**才会发生。这里缺少 `mq_close(mq)`，导致描述符泄露。
+
+### 对比：app_pool_close 中的正确写法
+
+```c
+mq_close(mq);        // ✅ 先关描述符
+mq_unlink(MQ_NAME);  // ✅ 再删名字
+```
+
+### 修复
+
+```c
+if (threads == NULL)
+{
+    perror("malloc");
+    mq_close(mq);          // 先关闭描述符
+    mq_unlink(MQ_NAME);    // 再移除队列名
+    return -1;
+}
+```
+
+---
+
+## 39. 线程池的并发模型：竞争消费者
+
+### 核心问题：多个线程是"一起干一个活"还是"各抢各的活"？
+
+**各抢各的活。** 6 个线程全部阻塞在 `mq_receive` 上，当一条消息入队时，内核只唤醒**其中一个**线程来领取，其他线程继续阻塞等下一轮。
+
+```
+         ┌─→ thread-1: mq_receive(阻塞)
+         │
+mq_send ─┼─→ thread-2: mq_receive(阻塞)  ← 内核随机挑一个唤醒
+         │
+         ├─→ thread-3: mq_receive(阻塞)
+         │
+         └─→ thread-N: mq_receive(阻塞)
+```
+
+这是 POSIX 消息队列的**内置语义**：多读者共享同一队列时，每条消息只投递给一个读者。不需要额外的锁或调度逻辑。
+
+### 测试代码验证
+
+```c
+app_pool_init(6);    // 6 个线程阻塞等待
+for (int i = 0; i < 5; i++)
+    app_pool_registerTask(task_func, name);  // 5 个任务
+```
+
+实际效果：5 个任务被 6 个线程竞争抢走，至少 1 个线程全程没抢到任务。每个 `task_func` 内部打印的 `tid` 各不相同，证明任务被分发到了不同线程。
+
+### 空闲线程不占 CPU
+
+`mq_receive` 是阻塞睡眠而非忙等——队列空时内核把线程移出运行队列（`TASK_INTERRUPTIBLE`），有新消息到达时才唤醒。0% CPU 占用。
+
+---
+
+## 40. mq_send 返回值与任务结果丢失
+
+### mq_send 返回值
+
+| 返回值 | 含义 |
+|--------|------|
+| `0` | 发送成功 |
+| `-1` | 失败，`errno` 被设置 |
+
+`app_pool_registerTask` 直接透传 `mq_send` 的返回值，调用方可据此判断投递是否成功。
+
+### 阻塞风险
+
+`mq_open` 时未设置 `O_NONBLOCK`，队列满（10 条消息）时 `mq_send` 会**阻塞调用方**直到有空位。如果调用方是主线程，可能导致程序整体卡死。
+
+### 任务函数的返回值被丢弃
+
+```c
+static void *thread_func(void *arg)
+{
+    Task task;
+    while (1)
+    {
+        mq_receive(mq, (char *)&task, sizeof(Task), NULL);
+        task.func(task.arg);  // ← 返回 void*，直接被忽略
+    }
+}
+```
+
+这是 **fire-and-forget（投后即忘）** 模型：
+- 调用方只能知道"任务有没有投递成功"（`mq_send` 返回值）
+- 无法知道"任务执行结果是什么"（`task.func` 返回值被丢弃）
+- 也无法知道 `mq_receive` 是否成功（返回值未检查）
+
+适合日志写入、通知发送等不需要结果的场景；需要获取任务结果则需引入另一条回传通道。
+
+---
+
+# Git Commit API 分析（按时间顺序）
+
+## Commit 1: 77f05ca — app_mqtt_test
+
+**新增函数声明** (`app/app_mqtt.h`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `int app_mqtt_init(void)` | 初始化 MQTT 客户端连接（连接到 broker、订阅主题） |
+| `void app_mqtt_close(void)` | 关闭 MQTT 连接并释放资源 |
+| `int app_mqtt_send(char *json)` | 向 MQTT broker 发布一条 JSON 格式消息到推送主题 |
+| `void app_mqtt_registerRecvCallback(int (*callback)(char *json))` | 注册接收消息的回调函数，当订阅主题收到消息时被调用 |
+
+**新增宏定义** (`app/app_mqtt.h`)：
+
+| 宏 | 值 | 含义 |
+|----|-----|------|
+| `ADDRESS` | `"tcp://192.168.159.1:1883"` | MQTT broker 地址 |
+| `CLIENTID` | `"b253ba38-..."` | MQTT 客户端唯一标识 |
+| `TOPIC_PULL` | `"remote_to_gateway"` | 订阅主题（云端下发） |
+| `TOPIC_PUSH` | `"gateway_to_remote"` | 发布主题（网关上推） |
+| `QOS` | `1` | 消息质量等级：至少一次 |
+| `TIMEOUT` | `10000L` | 连接超时（毫秒） |
+
+**新增测试函数** (`Test/app_mqtt_test.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `int recv_callback(char *json)` | 测试用的消息接收回调函数 |
+
+---
+
+## Commit 2: 32eb3ef — app_mqtt_test 改业务层回调函数名称
+
+**无新增 API，仅重命名**：
+- 将 `recv_callback` 重命名为 `app_recv_callback`，使其不与 `app_mqtt.c` 中内部的 `recv_callback` 变量同名，提升代码可读性。
+
+---
+
+## Commit 3: 2dac1d1 — 创建线程测试
+
+**新增测试函数** (`Test/thread/01_create.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `void *thread_func1(void *arg)` | 第一个测试线程函数，打印线程 ID |
+| `void *thread_func2(void *arg)` | 第二个测试线程函数，打印线程 ID |
+
+> 使用 POSIX `pthread_create` / `pthread_join` API 创建和等待两个子线程。
+
+---
+
+## Commit 4: f51dbe3 — 取消线程测试
+
+**新增函数** (`Test/thread/02_sum_sqr.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `int calc_sqr(int a)` | 模拟耗时计算（sleep 1秒），返回 a 的平方 |
+
+**新增函数** (`Test/thread/02_sum_sqr_thread.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `int calc_sqr(int a)` | 模拟耗时计算，返回 a 的平方 |
+| `void *calc_sqr_thread_fun(void *arg)` | 线程函数，计算数值平方并通过 `pthread_exit` 返回结果 |
+
+**新增函数** (`Test/thread/03_concel.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `void *task(void *arg)` | 长时间运行的任务线程函数（sleep 3秒），用于演示 `pthread_cancel` 取消线程 |
+
+> 演示 `pthread_cancel` + `pthread_join` + `PTHREAD_CANCELED` 判断线程是否被取消。
+
+---
+
+## Commit 5: 9aabbaa — 使用互斥锁 mutex 解决多线程竞争
+
+**新增函数** (`Test/thread/04_race_condition.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `void *add_thread(void *argv)` | 不加锁地对共享变量执行 `+1`，暴露竞态条件 |
+
+**新增函数** (`Test/thread/04_mutex_lock.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `void *add_thread(void *argv)` | 使用 `pthread_mutex_lock`/`pthread_mutex_unlock` 保护共享变量累加操作 |
+
+**关键数据类型/宏** (`04_mutex_lock.c`)：
+
+| 定义 | 说明 |
+|------|------|
+| `static pthread_mutex_t counter_mutex = PTHREAD_MUTEX_INITIALIZER` | 静态初始化互斥锁 |
+| `#define THREAD_COUNT 20000` | 创建的线程数量 |
+
+> 对比两个文件演示：无锁时 20000 个线程累加结果小于 20000（竞态导致丢失更新），加锁后结果为准确的 20000。
+
+---
+
+## Commit 6: 6ee8fef — 消息队列测试
+
+**新增函数** (`Test/thread/05_mqueue_test.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `void *first_thread_func(void *arg)` | 接收线程，阻塞调用 `mq_receive` 读取消息队列中的消息 |
+| `void *second_thread_func(void *arg)` | 发送线程，调用 `mq_send` 向消息队列发送一条字符串消息 |
+
+**关键全局变量**：
+
+| 定义 | 类型 | 说明 |
+|------|------|------|
+| `mq_name` | `const char *` | 消息队列名称 `"/test_queue"` |
+| `mqd` | `mqd_t` | 消息队列描述符 |
+
+> 演示 POSIX 消息队列的完整生命周期：`mq_open`（创建） -> `mq_send`（发送） -> `mq_receive`（接收） -> `mq_close`（关闭） -> `mq_unlink`（删除）。
+
+---
+
+## Commit 7: e5ab318 — 线程池测试
+
+**新增类型定义** (`app/app_pool.h`)：
+
+```c
+typedef struct {
+    void *(*func)(void *);  // 任务函数指针
+    void *arg;              // 任务参数
+} Task;
+```
+
+**新增函数声明** (`app/app_pool.h`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `int app_pool_init(int size)` | 初始化线程池，创建 size 个工作线程和一个 POSIX 消息队列 |
+| `int app_pool_close()` | 关闭线程池，取消所有工作线程并清理消息队列 |
+| `int app_pool_registerTask(void *(*func)(void *), void *argv)` | 向线程池提交一个任务（函数指针+参数），通过消息队列分发给空闲工作线程 |
+
+**新增内部静态函数** (`app/app_pool.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `static void *thread_func(void *arg)` | 工作线程的主循环，阻塞等待消息队列中的 Task 并执行 |
+
+**新增测试函数** (`Test/app_pool_test.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `void *task_func(void *arg)` | 测试任务函数，打印任务名称和线程 ID |
+
+---
+
+## Commit 8: b285b0c — 双缓冲机制测试
+
+**新增类型定义** (`app/app_buffer.h`)：
+
+```c
+typedef struct {
+    unsigned char *ptr;   // 数据指针
+    int total_size;       // 缓冲区总容量（字节）
+    int len;              // 当前已用长度
+} SubBuffer;
+
+typedef struct {
+    SubBuffer *sub_buffers[2];   // 两个子缓冲区
+    int read_index;              // 当前读缓冲区索引
+    int write_index;             // 当前写缓冲区索引
+    pthread_mutex_t read_lock;   // 读互斥锁
+    pthread_mutex_t write_lock;  // 写互斥锁
+} Buffer;
+```
+
+**新增函数声明** (`app/app_buffer.h`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `Buffer *app_buffer_init(int total_size)` | 分配并初始化双缓冲区，创建两个 SubBuffer 和两个互斥锁 |
+| `void app_buffer_free(Buffer *buffer)` | 释放双缓冲区占用的所有内存 |
+| `int app_buffer_write(Buffer *buffer, char *data, int data_len)` | 以 TLV 格式向写缓冲区追加一条消息（线程安全） |
+| `int app_buffer_read(Buffer *buffer, char *data_buf, int buf_len)` | 从读缓冲区读取一条消息（线程安全），自动处理缓冲区切换 |
+
+**新增内部静态函数** (`app/app_buffer.c`)：
+
+| 函数签名 | 功能描述 |
+|---------|---------|
+| `static SubBuffer *sub_buffer_init(int total_size)` | 分配并初始化一个子缓冲区 |
+| `static void swap_buffer(Buffer *buffer)` | 交换读写缓冲区索引，在双重锁保护下完成原子切换 |
+
+**新增测试文件** (`Test/app_buffer_test.c`)：
+
+无新增命名函数，`main()` 直接测试 `app_buffer_init` / `write` / `read` 完整流程。
+
+---
+
+## API 演进总结
+
+| 阶段 | Commit | 新增的核心抽象 |
+|------|--------|-------------|
+| 1. MQTT 通信 | 77f05ca | MQTT 初始化/发送/接收回调 |
+| 2. 多线程基础 | 2dac1d1, f51dbe3 | `pthread_create` / `pthread_join` / `pthread_cancel` |
+| 3. 线程同步 | 9aabbaa | `pthread_mutex_lock` / `pthread_mutex_unlock` |
+| 4. 线程间通信 | 6ee8fef | POSIX `mqueue`（`mq_open` / `mq_send` / `mq_receive`） |
+| 5. 线程池 | e5ab318 | `Task` 结构体 + 消息队列驱动的固定大小线程池 |
+| 6. 双缓冲区 | b285b0c | `SubBuffer` + `Buffer` + 读写锁分离 + TLV 帧格式 |
