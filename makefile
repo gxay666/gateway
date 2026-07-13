@@ -47,7 +47,7 @@ app_buffer_test: Test/app_buffer_test.c $(app_buffer) $(log)
 app_device_test: Test/app_device_test.c $(app_device) $(log) $(app_buffer) $(app_pool) $(app_message) $(json) $(app_common) $(app_mqtt) $(app_bt)
 	-$(CC) $^ -o $@ -IThirdparty -Iapp -lpaho-mqtt3c
 	-./$@
-	-rm $@
+	-rm $@	
 # gcc -I 选项用于指定包含文件（header files）的搜索路径
 # $^: 所有依赖
 # $@：目标名
