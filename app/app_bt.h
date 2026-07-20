@@ -1,6 +1,13 @@
 #if !defined(_APP_BT)
 #define _APP_BT
 #include "app_device.h"
+
+typedef enum
+{
+    BT_BAUD_9600 = '4',
+    BT_BAUD_115200 = '8'
+} BTBraudRate;
+
 /**
  * 初始化
  * 1. 将蓝牙数据的预处理方法装配给设备模块

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "log/log.h"
+#include "app_serial.h"
 
 // 缓冲区
 static char read_buf[1024];
@@ -138,7 +139,7 @@ static int init_bt(Device *device)
     if (app_bt_status(device) == 0)
     {
         // 修改蓝牙波特率
-        app_bt_setBaudRate(device, BT_115200);
+        app_bt_setBaudRate(device, BT_BAUD_115200);
         // 重置
         app_bt_reset(device);
         sleep(2); // 等待蓝牙复位

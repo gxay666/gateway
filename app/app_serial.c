@@ -6,10 +6,9 @@ int app_serial_init(Device *device)
     // 设置原始模式
     app_serial_setRaw(device);
     // 设备波特率
-    app_serial_setBraudRate(device, BR_9600); // 初始设置低的，后面修改为
-    115200
-        // 设置校验位
-        app_serial_setParity(device, Parity_NONE);
+    app_serial_setBraudRate(device, BR_9600); // 初始设置低的，后面修改为115200
+    // 设置校验位
+    app_serial_setParity(device, Parity_NONE);
     // 设置停止位
     app_serial_setStopBits(device, SB_1);
     // 刷新串口，让设置生效
