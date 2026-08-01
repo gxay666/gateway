@@ -1578,3 +1578,56 @@ typedef struct {
 | 4. 线程间通信 | 6ee8fef | POSIX `mqueue`（`mq_open` / `mq_send` / `mq_receive`） |
 | 5. 线程池 | e5ab318 | `Task` 结构体 + 消息队列驱动的固定大小线程池 |
 | 6. 双缓冲区 | b285b0c | `SubBuffer` + `Buffer` + 读写锁分离 + TLV 帧格式 |
+
+---
+
+# 项目架构总结（2026-07-27）
+
+## 项目定位
+
+基于嵌入式 Linux 的智能网关（C 语言），目标硬件全志 V3s（ARM Cortex-A7）。通过蓝牙/串口连接非联网设备，经 MQTT 与云端双向通信。
+
+## 目录结构
+
+- `main.c` — 应用入口，调用 `app_runner_run()`
+- `app/` — 9 个核心模块（app_runner / app_device / app_buffer / app_pool / app_mqtt / app_bt / app_serial / app_message / app_common）
+- `Thirdparty/` — rxi/log.c + cJSON
+- `toolchain/` — Linaro GCC 12.3.1 交叉编译工具链
+- `Test/` — 单元测试 + 教学示例
+- `output/` — 预构建的嵌入式系统镜像
+- `daemon/` / `Init/` / `OTA/` — 预留未开发
+
+## 核心数据流
+
+```
+上行：Device File ──read──> post_read hook ──> up_buffer ──> 线程池 ──> MQTT Publish ──> 云端
+下行：云端 ──> MQTT Subscribe ──> 线程池 ──> down_buffer ──> pre_write hook ──write──> Device File
+```
+
+## 并发模型
+
+| 线程 | 数量 | 职责 |
+|------|------|------|
+| 读线程 | 1 | 循环读取设备文件，经钩子处理后写入上游缓冲区 |
+| 线程池工作线程 | N | 上行→MQTT发布；下行→设备写入 |
+| MQTT 回调线程 | Paho管理 | 接收云端消息写入下游缓冲区 |
+
+## 关键技术设计
+
+- **双缓冲区（乒乓缓冲）**：两个 SubBuffer 交替读写，读/写持有不同互斥锁，互不阻塞。数据按 TLV 帧（1字节长度头+载荷）组织
+- **插件式钩子**：Device.post_read / Device.pre_write 函数指针，蓝牙模块用 AT 命令实现
+- **线协议**：3 字节头（conn_type/id_len/msg_len）+ 变长 id/msg 的紧凑二进制格式，与 JSON 互转
+- **Fire-and-forget 任务**：线程池丢弃任务返回值
+- **信号驱动退出**：SIGTERM/SIGINT 触发应用退出
+
+## 开发进度
+
+✅ 已完成：日志、JSON编解码、消息编解码、MQTT客户端、线程池、双缓冲区、设备抽象、蓝牙Mesh+AT命令、串口配置、应用编排器、信号处理、main入口
+
+❌ 未开发：daemon（守护进程）、Init（启动脚本）、OTA（固件升级）
+
+## 已知问题
+
+1. `app_pool_init` malloc 失败时 mq_unlink 前未 mq_close，泄漏消息队列描述符
+2. `app_device_start` 检查 is_running 与设置之间非原子（TOCTOU 竞态）
+3. `app_device_init` 中 open() 返回值未检查；线程池 mq_receive 返回值未检查
