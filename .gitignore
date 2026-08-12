@@ -3,3 +3,6 @@
 *.i
 *.s
 *.o
+
+/output/
+/sysroot/
