@@ -21,7 +21,7 @@ size_t write_callback(void *ptr, size_t size, size_t nmemb, void *userp)
     char *data = (char *)ptr;
     char *json_buf = (char *)userp;
     size_t data_len = size * nmemb;
-    memcpy(json_buf, data, data_len);
+    memcpy(json_buf, data, data_len); // 目标地址，源地址，复制长度
     json_buf[data_len] = '\0';
     return data_len;
 }
@@ -38,6 +38,10 @@ char *ota_http_getJson(char *url)
 {
     // 初始化 CURL
     CURL *curl = curl_easy_init();
+    if (curl == NULL)
+    {
+        perror("curl_easy_init error");
+    }
     // 设置 URL
     curl_easy_setopt(curl, CURLOPT_URL, url);
     // 设置回调函数

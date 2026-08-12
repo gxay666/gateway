@@ -1631,3 +1631,163 @@ typedef struct {
 1. `app_pool_init` malloc 失败时 mq_unlink 前未 mq_close，泄漏消息队列描述符
 2. `app_device_start` 检查 is_running 与设置之间非原子（TOCTOU 竞态）
 3. `app_device_init` 中 open() 返回值未检查；线程池 mq_receive 返回值未检查
+
+---
+
+# OTA 模块 — ota_http.c 函数实现分析（2026-08-01）
+
+## 概述
+
+OTA/ota_http.c 是基于 libcurl 的 HTTP 客户端层，提供固件信息查询和固件下载两个接口。头文件 ota_http.h 定义了两个 URL 宏和本地存储路径：
+
+- `OTA_URL_FILEINFO` = `http://192.168.0.104:8000/fileinfo.json`（固件元信息）
+- `OTA_URL_DOWNLOAD` = `http://192.168.0.104:8000/download/gateway`（固件下载）
+- `OTA_LOCAL_FILE_PATH` = `/root/gateway.update`（本地保存路径）
+
+## 函数实现
+
+### write_callback — libcurl 写回调
+
+```c
+size_t write_callback(void *ptr, size_t size, size_t nmemb, void *userp)
+```
+
+每次 HTTP 响应到达时被 curl 调用：
+- `data_len = size * nmemb` 计算实际字节数
+- `memcpy(json_buf, data, data_len)` 拷入用户缓冲区
+- `json_buf[data_len] = '\0'` 结尾补终止符
+- 返回 data_len 告知 curl 成功；返回其他值 curl 视为出错
+
+### ota_http_getJson — GET 获取 JSON
+
+```c
+char *ota_http_getJson(char *url)
+```
+
+用于查询固件更新信息的 HTTP GET 请求：
+
+1. `curl_easy_init()` 创建会话
+2. `CURLOPT_URL` 设置目标 URL
+3. `CURLOPT_WRITEFUNCTION` 注册 write_callback 回调
+4. `malloc(1024)` 分配 1KB 缓冲区作为回调参数
+5. `curl_easy_perform()` 阻塞执行请求
+6. 出错时 log_error + 返回 NULL
+7. `curl_easy_cleanup()` 释放资源
+8. 返回 JSON 字符串（调用者负责 free）
+
+⚠️ 固定 1KB 缓冲区，超大 JSON 会溢出；失败时部分路径未释放 json 缓冲区。
+
+### ota_http_download — 下载固件文件
+
+```c
+int ota_http_download(char *url, char *file_path)
+```
+
+GET 下载固件二进制到本地文件，返回 0 成功 / -1 失败：
+
+1. `curl_easy_init()` 创建会话
+2. `CURLOPT_URL` 设置下载 URL
+3. `CURLOPT_WRITEFUNCTION` 设为标准库 `fwrite`（无需自定义回调）
+4. `fopen(file_path, "wb")` 打开目标文件
+5. `CURLOPT_WRITEDATA` 传 FILE* 指针
+6. `curl_easy_perform()` 阻塞下载
+7. `curl_easy_cleanup()` + `fclose(file)` 释放资源
+
+### 两个函数对比
+
+| | ota_http_getJson | ota_http_download |
+|---|---|---|
+| 用途 | 查询固件版本/元信息 JSON | 下载固件二进制文件 |
+| URL | fileinfo.json | download/gateway |
+| 写回调 | 自定义 write_callback → 内存 | 标准库 fwrite → 文件 |
+| 数据容器 | malloc(1024) 缓冲区 | FILE* 文件指针 |
+| 返回值 | char* / NULL | 0 / -1 |
+
+## 调用关系
+
+上层 ota_runner 先用 getJson 查询服务器固件版本，若需更新则用 download 下载 .update 文件到 OTA_LOCAL_FILE_PATH，后续替换/重启。
+
+## 已知问题
+
+- write_callback 固定 1KB 缓冲区，无分界大小检查，长 JSON 响应会导致缓冲区溢出
+- getJson 中 malloc 的 json 在 curl_easy_perform 失败路径上未 free，造成内存泄漏
+
+## libcurl 核心 API 详解
+
+### curl_easy_setopt(curl, CURLOPT_URL, url)
+
+告诉 curl **请求的目标地址**。指定 URL 后，`curl_easy_perform()` 会向该地址发起 HTTP 请求。
+
+### curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback)
+
+告诉 curl **收到响应数据后交给哪个函数处理**。签名为 `size_t(void *ptr, size_t size, size_t nmemb, void *userp)`，curl 每收到一块数据就调用一次该函数，由回调决定如何存储。如果不设此项，curl 默认将响应数据写到 stdout。
+
+### curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)json)
+
+告诉 curl **回调函数的第四个参数（userp）传什么**。这里传入 `json` 缓冲区指针，回调函数内部通过 `userp` 拿到它并写入数据。`getJson` 传内存指针、`download` 传 `FILE*` 指针，同一套回调机制适配不同存储目标。
+
+### curl_easy_perform(curl)
+
+**阻塞执行 HTTP 请求**，完成建连→发请求→收响应→写数据的全过程：
+
+1. 解析 URL，建立 TCP 连接
+2. 构造并发送 HTTP GET 请求报文
+3. 接收响应头和数据，每收到一块数据就调用已注册的 `WRITEFUNCTION` 回调写入 `WRITEDATA` 指定的容器
+4. 传输完毕或出错时返回
+
+返回值类型为 `CURLcode` 枚举：
+- `CURLE_OK`（0）— 成功
+- 其他值 — 各类错误码，可用 `curl_easy_strerror(res)` 转换为可读字符串
+
+调用前需完成三项配置（URL + WRITEFUNCTION + WRITEDATA），调用后需 `curl_easy_cleanup()` 释放资源。
+
+### curl_easy_cleanup(curl)
+
+释放 `curl_easy_init()` 创建的 CURL 句柄及其内部持有的所有资源（连接缓存、SSL 上下文等）。每个 `init` 必须对应一次 `cleanup`，否则内存泄漏。
+
+### curl_easy_strerror(res)
+
+将 `CURLcode` 错误码翻译为人类可读的字符串（如 `"Couldn't connect to server"`），用于日志输出和调试。仅用于可读显示，不应在程序逻辑中做字符串匹配。
+
+### CURL* 与 URL 的区别
+
+`curl` 变量（`CURL *`）是 libcurl 的**会话句柄**（不透明指针），不是 URL 字符串。url 字符串通过 `CURLOPT_URL` 设置进去，只是句柄内部配置的众多属性之一。
+
+- `CURL *curl` — libcurl 会话对象，封装了一次 HTTP 请求的全部配置和状态
+- `char *url` — 目标地址字符串
+
+### 句柄 vs 指针
+
+**本质相同**（都是指针），区别在于**是否暴露内部结构**：
+
+| | 普通指针 | 句柄（不透明指针） |
+|------|------|------|
+| 内部结构 | 头文件中公开 | 对调用者隐藏 |
+| 操作方式 | 可直接 `p->field` | 只能通过库函数 |
+| 为什么 | 简单直接 | 库可随意改内部实现，不影响调用方代码 |
+| 例子 | 自定义 `struct MyData *` | `CURL *`、`FILE *` |
+
+日常交流中两者经常混用，说"句柄"强调的是"你不该碰它内部，只能通过 API 用"。
+
+### fwrite — C 标准库文件写入函数
+
+```c
+size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
+```
+
+| 参数 | 含义 |
+|------|------|
+| `ptr` | 要写入的数据指针 |
+| `size` | 每项大小（始终为 1 字节） |
+| `nmemb` | 项数 |
+| `stream` | 目标 `FILE*` 流 |
+| 返回值 | 实际写入的项数 |
+
+ota_http_download 中将其直接作为 curl 的回调：
+
+```c
+curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, fwrite);  // fwrite 签名正好匹配 WRITEFUNCTION 要求
+curl_easy_setopt(curl, CURLOPT_WRITEDATA, file);         // file 作为 fwrite 的第四个参数
+```
+
+签名 `size_t(void*, size_t, size_t, void*)` 天然匹配 curl 回调要求——curl 每收到一块数据就调用 `fwrite(ptr, size, nmemb, file)`，数据被顺序写入磁盘文件，无需自定义回调。

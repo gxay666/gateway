@@ -8,6 +8,7 @@ app_pool:=app/app_pool.h app/app_pool.c
 app_buffer := app/app_buffer.h app/app_buffer.c
 app_device := app/app_device.h app/app_device.c
 app_bt := app/app_bt.h app/app_bt.c
+ota_http:= OTA/ota_http.c OTA/ota_http.h
 CFLAGS := -g -O0 -Wall
 
 log_test: Test/log_Test/log_test.c $(log)
@@ -48,6 +49,10 @@ app_device_test: Test/app_device_test.c $(app_device) $(log) $(app_buffer) $(app
 	-$(CC) $^ -o $@ -IThirdparty -Iapp -lpaho-mqtt3c
 	-./$@
 	-rm $@	
+ota_http_test: Test/ota_http_test.c $(ota_http) $(log)
+	-$(CC) $^ -o $@ -Iapp -IOTA -IThirdparty -lcurl
+	-./$@
+	-rm $@
 # gcc -I 选项用于指定包含文件（header files）的搜索路径
 # $^: 所有依赖
 # $@：目标名
