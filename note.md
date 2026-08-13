@@ -1791,3 +1791,122 @@ curl_easy_setopt(curl, CURLOPT_WRITEDATA, file);         // file 作为 fwrite �
 ```
 
 签名 `size_t(void*, size_t, size_t, void*)` 天然匹配 curl 回调要求——curl 每收到一块数据就调用 `fwrite(ptr, size, nmemb, file)`，数据被顺序写入磁盘文件，无需自定义回调。
+
+---
+
+## OTA 版本管理模块（OTA/ota_version.c）
+
+### 模块整体流程
+
+```
+获取远程 JSON → 解析版本号(major.minor.patch) → 版本比较 → [无需更新] 返回 0
+                                                    ↓
+                                              [需要更新]
+                                                    ↓
+                                              下载固件文件
+                                                    ↓
+                                         计算本地文件 SHA1 哈希
+                                                    ↓
+                                        SHA1 比对: 相同 → reboot() 重启
+                                                 不同 → 删除文件, 返回 -1
+```
+
+### get_file_sha() — 计算文件 SHA1 哈希
+
+对文件内容分块计算 SHA1（40 位十六进制字符串），用于下载文件的完整性校验：
+
+1. `fopen(filepath, "rb")` 二进制模式打开
+2. 分配 32KB 堆缓冲区，循环 `fread` 分块读取
+3. 每块数据用 `EVP_DigestUpdate` 增量更新哈希
+4. `EVP_DigestFinal_ex` 得到 20 字节摘要
+5. `sprintf("%02x")` 把每字节转 2 位十六进制字符，得到 41 字节输出串（含结尾 `\0`）
+
+返回值是 `malloc` 分配的字符串，调用者需 `free()` 释放。
+
+### 语义化版本号比较
+
+三级优先级比较：先主版本，再次版本，最后修订版本：
+
+```c
+if (VERSION_MAJOR > version_major || 
+    (VERSION_MAJOR == version_major && VERSION_MINOR > version_minor) || 
+    (VERSION_MAJOR == version_major && VERSION_MINOR == version_minor && VERSION_PATCH >= version_patch))
+```
+
+**易错点：** 最后一级必须用 `>=` 而不是 `>`，否则版本完全相等时（如 3.1.0 == 3.1.0）会误判为"需要更新"，导致每次启动都重复下载固件。
+
+### OpenSSL 3.0 SHA1 旧 API 迁移到 EVP_Digest
+
+OpenSSL 3.0 起 `SHA1_Init/SHA1_Update/SHA1_Final` 被标记废弃（`-Wdeprecated-declarations` 警告）。现代写法使用 EVP 通用摘要接口：
+
+| 旧 API（废弃） | 新 API（EVP） | 说明 |
+|------|------|------|
+| `SHA_CTX ctx; SHA1_Init(&ctx)` | `EVP_MD_CTX *ctx = EVP_MD_CTX_new();` + `EVP_DigestInit_ex(ctx, EVP_sha1(), NULL)` | 初始化上下文 |
+| `SHA1_Update(&ctx, data, len)` | `EVP_DigestUpdate(ctx, data, len)` | 增量输入数据 |
+| `SHA1_Final(hash, &ctx)` | `EVP_DigestFinal_ex(ctx, hash, &hashLen)` | 得到摘要，长度由 `hashLen` 输出参数给出 |
+| （无需显式释放） | `EVP_MD_CTX_free(ctx)` | 释放上下文 |
+
+EVP 是**算法无关**的通用接口，换成 MD5/SHA256 只需把 `EVP_sha1()` 换成 `EVP_sha256()`，其余代码不变。摘要缓冲区用 `EVP_MAX_MD_SIZE`（64 字节）定长即可容纳任何算法。
+
+### reboot() 系统调用
+
+```c
+reboot(RB_AUTOBOOT);
+```
+
+内核提供的重启调用，`RB_AUTOBOOT` 表示正常重启（等效 `reboot` 命令）。固件验证通过后调用，由启动脚本负责用新固件替换旧程序。需要 `#include <sys/reboot.h>`，一般需要 root 权限。
+
+### 内存泄漏易错点
+
+`cJSON_Parse` 返回的 `root`（`cJSON_Delete` 释放）和 HTTP 接口返回的 `json` 字符串（`free` 释放），在函数内**每个提前 `return` 的分支**都要释放：
+
+- "已是最新版本" 提前返回 → 必须 `free(json) + cJSON_Delete(root)`
+- "下载失败" 提前返回 → 同上
+- 注意区分 `cJSON_Delete`（cJSON 树用）和 `free`（普通 malloc 内存用）
+
+排查方法：函数体里数一下 `malloc/cJSON_Parse` 出现次数，和 `free/cJSON_Delete` 出现次数对不上就说明有泄漏分支。
+
+---
+
+## makefile 排错：权限不够 / 错误 127
+
+### 现象
+
+```
+OTA/ota_http.c OTA/ota_http.h Thirdparty/log/log.h Thirdparty/log/log.c
+make: OTA/ota_http.c: 权限不够
+make: *** [makefile:58：ota_version_test] 错误 127
+```
+
+### 原因
+
+makefile 规则中，依赖行和命令行**以 Tab 开头区分**。本例中：
+
+```makefile
+ota_version_test: Test/ota_version_test.c $(ota_version) $(json)
+	$(ota_http) $(log)          ← 以 Tab 开头，被当作 shell 命令执行！
+	-$(CC) $^ -o $@ ...
+```
+
+`$(ota_http)` 展开为 `OTA/ota_http.c OTA/ota_http.h`，shell 把 `.c` 文件当可执行文件运行，但它没有 x 权限（`-rw-rw-r--`），于是报"权限不够"，shell 命令失败退出 → make 报错误 127（127 = 命令执行失败）。
+
+### 修复
+
+把误写成命令行的变量展开合并到依赖行：
+
+```makefile
+ota_version_test: Test/ota_version_test.c $(ota_version) $(json) $(ota_http) $(log)
+	-$(CC) $^ -o $@ -Iapp -IOTA -I Thirdparty -lcurl -lcrypto
+```
+
+### makefile 语法要点回顾
+
+| 符号 | 含义 |
+|------|------|
+| 行首 Tab | 该行是 shell 命令（配方 recipe） |
+| 无 Tab | 目标/依赖声明或变量定义 |
+| `-` 前缀 | 该命令失败也继续执行（如测试编译失败不中断 make） |
+| `$^` | 所有依赖文件列表 |
+| `$@` | 目标名 |
+| `-I` 目录 | 头文件搜索路径 |
+| `-l` 库名 | 链接库（如 `-lcurl`、`-lcrypto`、`-lpaho-mqtt3c`） |
