@@ -10,6 +10,17 @@ app_device := app/app_device.h app/app_device.c
 app_bt := app/app_bt.h app/app_bt.c
 ota_http:= OTA/ota_http.c OTA/ota_http.h
 ota_version:= OTA/ota_version.c OTA/ota_version.h
+
+app_serial:= app/app_serial.c app/app_serial.h
+app_runner:= app/app_runner.c app/app_runner.h
+daemon_sub_process:= daemon/daemon_sub_process.c daemon/daemon_sub_process.h
+daemon_runner:= daemon/daemon_runner.c daemon/daemon_runner.h
+IPATHS := -IThirdparty -Iapp -IOTA -Idaemon
+LLIBS := -lpaho-mqtt3c -lcurl -lcrypto
+OBJS := $(app_common) $(log) $(json) $(app_message) $(app_mqtt) $(app_buffer) \
+$(app_pool) $(app_device) $(app_bt) $(app_serial) $(app_runner) \
+$(ota_http) $(ota_version) $(daemon_sub_process) $(daemon_runner)
+
 CFLAGS := -g -O0 -Wall
 
 log_test: Test/log_Test/log_test.c $(log)
@@ -58,6 +69,11 @@ ota_version_test: Test/ota_version_test.c $(ota_version) $(json) $(ota_http) $(l
 	-$(CC) $^ -o $@ -Iapp -IOTA -I Thirdparty -lcurl -lcrypto
 	-./$@
 	-rm $@
+gateway_test: Test/gateway_test.c $(OBJS)
+	-$(CC) $^ -o $@ $(IPATHS) $(LLIBS)
+	./$@ daemon
+	-rm $@
+	
 # gcc -I 选项用于指定包含文件（header files）的搜索路径
 # $^: 所有依赖
 # $@：目标名

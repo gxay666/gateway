@@ -1910,3 +1910,80 @@ ota_version_test: Test/ota_version_test.c $(ota_version) $(json) $(ota_http) $(l
 | `$@` | 目标名 |
 | `-I` 目录 | 头文件搜索路径 |
 | `-l` 库名 | 链接库（如 `-lcurl`、`-lcrypto`、`-lpaho-mqtt3c`） |
+
+---
+
+## 守护进程 daemon 模块（daemon_runner.c + daemon_sub_process.c）
+
+### 整体作用
+
+嵌入式网关上的**进程看门狗（supervisor）**：守护 `app`（主业务）和 `ota`（在线升级）两个子进程。同一个可执行文件 `/usr/bin/gateway`，靠参数区分运行模式（`gateway app` / `gateway ota`）。子进程挂了自动拉起，累计异常退出超过 10 次则 `reboot(RB_AUTOBOOT)` 重启整机——嵌入式设备无人工值守，重启是最后的自愈手段。
+
+### daemon_runner.c 六步流程
+
+```c
+daemon(0, 1);          // 后台化：nochdir=0 → 工作目录切到 /；noclose=1 → 不自动重定向标准流（后面手动做）
+close(STDIN_FILENO); close(STDOUT_FILENO); close(STDERR_FILENO);
+open("/dev/null", O_RDWR);                    // 得到 fd 0（stdin），丢弃数据
+open(LOG_FILE, O_CREAT|O_WRONLY|O_APPEND, 0644); // 得到 fd 1（stdout）→ 日志文件
+open(LOG_FILE, O_CREAT|O_WRONLY|O_APPEND, 0644); // 得到 fd 2（stderr）→ 日志文件
+signal(SIGTERM, stop_handler); // 终止信号 → is_running = 0
+sub_processes[0] = daemon_sub_process_init("app");
+sub_processes[1] = daemon_sub_process_init("ota");
+while (is_running) { for(...) daemon_sub_process_checkStart(...); sleep(2); }
+for(...) daemon_sub_process_exit(...);
+```
+
+要点：
+
+- **重定向原理**：`open()` 总是返回当前最小的可用 fd。先关 0/1/2，再 open 三次，就依次拿到 fd 0、1、2。
+- `daemon()` 内部做了 fork（父进程退出）+ setsid（脱离控制终端成为新会话首进程）。
+- `daemon()` 之后 fork 出来的子进程（gateway app/ota）会**继承**重定向好的标准流，所以子进程的 printf 日志也自动写进 gateway.log。
+- 注意：代码注释写的"参数 1 0"与实际调用 `daemon(0, 1)` 不符，且语义描述是反的（0 才表示切换目录/关闭）。
+
+### daemon_sub_process_checkStart 看门狗核心
+
+```c
+if (pid > 0 && waitpid(pid, &exit_status, WNOHANG) == 0)
+    return 0;                       // 还活着，不管
+if (exit_status != 0) {             // 已挂且是异常退出
+    if (++fail_count > MAX_FAIL_COUNT) {  // > 10 次
+        log_error("...重启系统");
+        reboot(RB_AUTOBOOT);        // 重启整机
+    }
+}
+pid = fork();                       // 拉起子进程
+if (pid == 0) {
+    char *argv[] = {EXE_NAME, cmd_param, NULL};
+    execve(EXE_NAME, argv, NULL);   // 执行 /usr/bin/gateway app|ota
+    _exit(EXIT_FAILURE);            // exec 失败（exec 成功则本行不执行）
+}
+```
+
+`waitpid` 三返回值：`0`=还活着、`>0`(等于 pid)=已退出(状态写入 exit_status)、`-1`=出错。异常退出 = 非 0 退出码或被信号杀死。`_exit` 不刷新 stdio 缓冲区、不调用 atexit，fork 出的子进程里必须用它（用 `exit` 会把父进程缓冲的数据重复写出）。
+
+### 易错点 / 隐患
+
+1. **`fail_count` 从不复位**——累计（而非连续）失败 10 次就重启，即使中间正常跑了很久。
+2. **`exit_status` 初始为 0**：若 `waitpid` 返回 -1（如子进程被外部收尸），exit_status 仍为 0，这次失败不计入次数。
+3. **`kill(-1, SIGTERM)` 风险**：若 `daemon_sub_process_exit` 在进程从未启动（pid=-1）时被调用，`kill(-1,...)` 会向**所有**能发信号的进程广播 SIGTERM，后果严重。正常流程下先 checkStart 过所以 pid 有效，但属于隐患。
+4. 信号处理函数里的 `is_running` 严格来说应声明为 `volatile sig_atomic_t`；注册信号建议用 `sigaction` 代替 `signal`（跨平台语义不稳定）。
+5. `execve(..., NULL)` 的 envp 传 NULL 表示**不继承环境变量**，子程序若依赖环境变量会出问题。
+
+---
+
+## gateway_test：整个项目的统一入口（makefile 集成测试）
+
+makefile 第 72-75 行把 `Test/gateway_test.c` + `$(OBJS)`（全部 app/OTA/daemon/Thirdparty 源码）编译成单个二进制 `gateway_test`，然后 `./gateway_test daemon` 运行。
+
+`Test/gateway_test.c` 的 `main` 就是**真实 /usr/bin/gateway 的等价入口**，靠 `argv[1]` 分发：
+
+| 参数 | 调用 | 功能 |
+|------|------|------|
+| `app` | `app_runner_run()` | 主业务模块 |
+| `ota` | `ota_version_checkDailyUpdate()` | OTA 每日检查更新 |
+| `daemon` | `daemon_runner_start()` | 启动守护进程（看门狗） |
+| `version` | `ota_version_printVersion()` | 打印版本号 |
+| 其他 | 报错提示 | |
+
+注意：`./$@ daemon` 没有 `-` 前缀（失败会中断 make），且 daemon 模式是死循环——`make gateway_test` 会一直挂着不返回，直到 daemon 收到 SIGTERM；后面的 `-rm $@` 永远执行不到。
