@@ -7,3 +7,10 @@
 /output/
 /sysroot/
 /toolchain/
+
+# 测试编译/运行产物
+/app_device_test
+/test_dev_file
+Test/make_test/main
+Test/io/*.log
+Test/io/love2.txt
