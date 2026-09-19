@@ -2,11 +2,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h> // timeval / gettimeofday()
+/**
+ * 获取当前时间戳（毫秒级）
+ * @return 返回当前时间的毫秒时间戳
+ */
 long app_common_getCurrentTime()
 {
-    struct timeval tv;
-    // 获取当前时间
+    struct timeval tv; // 定义时间结构体变量，用于存储时间信息
+    // 获取当前时间，填充到tv结构体中
     gettimeofday(&tv, NULL);
+    // 将秒和微秒转换为毫秒并返回
+    // tv_sec: 存储自Epoch以来的秒数
+    // tv_usec: 存储微秒数（1秒 = 1000000微秒）
     return tv.tv_sec * 1000 + tv.tv_usec / 1000;
     // tv_sec: 秒 tv_usec:微秒
 }

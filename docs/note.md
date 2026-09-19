@@ -1987,3 +1987,2184 @@ makefile 第 72-75 行把 `Test/gateway_test.c` + `$(OBJS)`（全部 app/OTA/dae
 | 其他 | 报错提示 | |
 
 注意：`./$@ daemon` 没有 `-` 前缀（失败会中断 make），且 daemon 模式是死循环——`make gateway_test` 会一直挂着不返回，直到 daemon 收到 SIGTERM；后面的 `-rm $@` 永远执行不到。
+
+---
+
+## 网关项目能否在香橙派3B上运行（2026-09-08 问答）
+
+### 结论
+**能跑，但要适配**：原目标硬件是全志 V3s（ARM Cortex-A7，32 位 armhf），香橙派 3B 是瑞芯微 RK3566（ARM Cortex-A55，64 位 aarch64），二进制不通用。但项目代码是纯 C + POSIX（termios/线程/socket/curl/paho），无任何架构相关代码，可移植性好。
+
+### 方案对比
+- **方案 A（推荐）**：交叉工具链换成 `aarch64-linux-gnu-gcc` 重新编译；paho-mqtt3c/curl/openssl 在 3B 上 `apt install libpaho-mqtt3c-dev libcurl4-openssl-dev libssl-dev` 装 aarch64 版。
+- **方案 B（不推荐）**：保留 armhf 二进制 + 系统开 multiarch（A55 支持 AArch32、内核有 CONFIG_COMPAT 就能执行），但要 `dpkg --add-architecture armhf` 装一堆 `:armhf` 兼容库，且 glibc 版本要匹配编译 sysroot（本工程是 glibc 12.3.1），折腾。
+
+### 必须适配的硬件/环境点
+1. **串口**：V3s 用 `/dev/ttyS1` 接外置 AT 串口蓝牙模块；3B 的 UART 要先用设备树 overlay / armbian-config 使能引脚复用，节点号可能不是 ttyS1 → 改 `app/app_runner.h` 的 `DEVICE_FILE` 宏。
+2. **蓝牙**：项目用的是外接串口 BLE 模块（AT 命令），不是 SoC 自带蓝牙；3B 无板载蓝牙，接同一模块到 UART 即可，代码不用动。
+3. **服务器 IP**：MQTT broker（`app/app_mqtt.h`，原 192.168.159.1 是电脑 IP）、OTA 服务器（`OTA/ota_http.h`，192.168.0.104）改为目标局域网实际地址。
+4. **开机启动**：`Init/S99gateway` 用 start-stop-daemon，Debian/Ubuntu 系直接放 `/etc/init.d/` + `update-rc.d` 即可；daemon 模块的 `reboot(RB_AUTOBOOT)` 重启整机也通用。
+5. **glibc 版本**：编译用 sysroot 的 glibc 较新（gcc 12.3.1），部署系统需 ≥ 对应版本（Ubuntu 22.04+/Debian 12 无问题）。
+
+### 知识点：ARM 生态速记
+- `arm-linux-gnueabihf`（armhf）= 32 位 ARMv7 + 硬浮点；`aarch64-linux-gnu` = 64 位 ARMv8。
+- 64 位核（如 A55/A53）多数支持 AArch32 执行模式，但跑 32 位程序需要内核 CONFIG_COMPAT + 系统里装 32 位库（multiarch）。
+- 香橙派 3B：RK3566，四核 A55，官方系统是 Debian/Ubuntu aarch64。
+
+---
+
+## 项目能否不用板子直接跑（2026-09-11 问答）
+
+### 结论
+**能跑，而且现在就能在本机编译通过。** 但 `daemon` 子命令有把电脑搞重启的风险，见下面第 4 条。
+
+### 1. 编译：本来就是本机 gcc，不是交叉编译
+- `makefile:1` 是 `CC := gcc`，直接调本机编译器；`toolchain/`、`sysroot/` 两个目录里只有几个 `crt*.o` 桩文件（且已被 `.gitignore` 忽略），不是可用的交叉工具链。
+- 实测本机编译通过：
+  ```bash
+  gcc main.c app/*.c OTA/*.c daemon/*.c Thirdparty/log/log.c Thirdparty/cJSON/cJSON.c \
+      -o gateway_test -IThirdparty -Iapp -IOTA -Idaemon -lpaho-mqtt3c -lcurl -lcrypto
+  ```
+- 三个外部库本机已装齐：`libpaho-mqtt3c`、`libcurl`、`libcrypto`。
+
+### 2. 唯一的硬件依赖是 `/dev/ttyS1`，而且它不会让程序崩
+- `app/app_runner.h:3` 的 `DEVICE_FILE "/dev/ttyS1"`。
+- 本机确实有 `/dev/ttyS1` 节点（`crw-rw---- root dialout`），但当前用户 `gxay` **不在 dialout 组**，`open()` 会 EACCES 失败。
+- 关键：`app/app_device.c` 里 open 失败的判断被注释掉了 → `fd = -1` 也照样往下走，后面的 `tcgetattr`/`tcflush` 报错但程序不退出。所以**不会崩，只是收不到真实数据**。
+- 想真跑通收发，用虚拟串口对模拟蓝牙模块：
+  ```bash
+  sudo apt install socat
+  socat -d -d pty,raw,echo=0 pty,raw,echo=0     # 会打印两个 /dev/pts/N
+  ```
+  然后把 `DEVICE_FILE` 改成其中一个从设备路径（宏在头文件里，只能改代码重新编译）。
+
+### 3. 网络依赖：把服务器地址改回本机
+- MQTT broker `app/app_mqtt.h:4` 是 `tcp://192.168.159.1:1883` —— VMware NAT 网段，说明原来 broker（mosquitto）就跑在电脑上。
+- OTA 服务器 `OTA/ota_http.h:3-4` 是 `http://192.168.0.104:8000/...`，对应一个 `python3 -m http.server 8000`。
+- 不用板子时都改成 `127.0.0.1` 最省事：`sudo apt install mosquitto` + `python3 -m http.server 8000`。
+
+### 4. ⚠️ `daemon` 子命令会重启电脑
+- `daemon/daemon_sub_process.h:4` 写死 `EXE_NAME "/usr/bin/gateway"`，本机**不存在**这个文件。
+- 于是子进程 `execve` 失败 → `_exit(EXIT_FAILURE)` → 每 2 秒一轮 → `fail_count` 很快超过 `MAX_FAIL_COUNT`(10) → 走 `reboot(RB_AUTOBOOT)`。
+- **约 22 秒**（11 轮 × 2 秒）就会触发重启调用。
+- 普通用户跑：`reboot()` 需要 `CAP_SYS_BOOT`，返回 EPERM，**不会真重启**，只是刷错误日志。
+- **`sudo` 跑（或装成开机脚本跑）就会真的把电脑重启掉** —— 别这么干。
+- 非要在本机测 daemon，先把 `EXE_NAME` 改成实际二进制路径（头文件里第 5 行有注释掉的测试写法），再把 `daemon/daemon_runner.h:3` 的 `LOG_FILE "/home/root/gateway.log"` 改成存在的目录（`/home/root` 在本机不存在，open 失败且返回值没检查 → 日志直接丢）。
+
+### 5. 各子命令在本机的可用性
+| 子命令 | 本机可用性 |
+| --- | --- |
+| `./gateway_test version` | ✅ 实测可用，输出 `当前版本号: 3.1.0` |
+| `./gateway_test ota` / `update` | ⚠️ 要先把 OTA 地址改到本机并起 HTTP 服务 |
+| `./gateway_test app` | ⚠️ 能起来、不崩，但要虚拟串口 + 本机 mosquitto 才有真实收发 |
+| `./gateway_test daemon` | ❌ 见第 4 条，有重启风险 |
+
+### 一句话
+项目的业务代码是纯 POSIX（termios / 线程 / socket / curl / paho），没有任何架构相关代码，**本机（x86 Linux 桌面）跑得通**；要动的只有三个宏：串口路径、MQTT 地址、OTA 地址，外加 daemon 的 `EXE_NAME` / `LOG_FILE`。
+
+---
+
+## PC 上不接板子跑通完整链路（2026-09-12 实操记录）
+
+### 结论
+**跑通了，上下游全部验证通过，且一行源码都没改。** 关键在于：真正能跑的入口不是 `gateway_test`，而是 `Test/app_device_test.c`。
+
+### 三个决定性发现
+
+1. **MQTT broker 是现成的**。`app/app_mqtt.h:4` 里硬编码的 `192.168.159.1:1883` 实测是活着的 broker，裸 socket 发 CONNECT 收到 `20 02 00 00`（CONNACK，返回码 0 = 匿名连接被接受）。所以**不用装 mosquitto，也不用改地址**。
+2. **主流程 `./gateway_test app` 是断的**。`app_mqtt_init()` 和 `app_pool_init()` 在整个仓库的生产代码路径里**从来没有被调用过**，只在 `Test/app_device_test.c:8-9` 出现。而 `app/app_runner.c` 的注释写着"初始化设备, 内部初始化线程池和 mqtt"——说明这是漏了，不是有意设计。所以走 `gateway_test app` 永远不会连 MQTT。
+3. **`Test/app_device_test.c` 才是设计好的 PC 调试入口**。它自己补上了 mqtt/pool 初始化，并且把"设备文件"写成一个**普通文件** `/home/gxay/桌面/gateway/test_dev_file`——`.gitignore` 里早有 `/test_dev_file`，证明这条路本来就是留给自己在电脑上跑的，不需要串口。
+
+### 完整命令
+
+```bash
+cd /home/gxay/桌面/gateway
+
+# 1. 编译。不要用 make app_device_test：那个目标末尾有 -./$@ 而测试里是 sleep(10000)，会挂住终端
+gcc Test/app_device_test.c \
+    app/app_device.c app/app_bt.c app/app_serial.c app/app_buffer.c \
+    app/app_pool.c app/app_message.c app/app_common.c app/app_mqtt.c \
+    Thirdparty/log/log.c Thirdparty/cJSON/cJSON.c \
+    -o app_device_test -IThirdparty -Iapp -lpaho-mqtt3c -lpthread
+
+# 2. 建设备文件（路径在测试里硬编码）
+touch test_dev_file
+
+# 3. 后台运行
+./app_device_test > /tmp/app.log 2>&1 &
+
+# 4. 上行：往设备文件追加一帧，程序会读到并发布到 gateway_to_remote
+printf '\xf1\xdd\x07\x23\x23\xff\xffABC' >> test_dev_file
+
+# 5. 下行：向 remote_to_gateway 发 JSON，程序会转成 AT 指令写回设备文件
+#    （本机没装 mosquitto 客户端，用 LLCOM 或裸 socket 脚本发）
+```
+
+### 实测日志
+
+启动：
+```
+DEBUG app/app_mqtt.c:108: MQTT初始化成功
+DEBUG app/app_pool.c:49: 线程池初始化成功
+ERROR app/app_serial.c:117: tcgetattr error          ← 正常，普通文件不是 tty
+ERROR app/app_bt.c:121: 蓝牙初始化失败                 ← 正常，没有真蓝牙模块
+DEBUG app/app_device.c:224: 设备启动成功
+```
+
+上行（追加帧之后）：
+```
+DEBUG app/app_mqtt.c:145: MQTT发布消息成功: {"conn_type":1,"id":"2323","msg":"414243"}
+DEBUG app/app_mqtt.c:32: 消息已送达                   ← QOS 1 的 broker 确认回调
+```
+
+下行（发 JSON `{"conn_type":1,"id":"2323","msg":"68656c6c6f"}` 之后）：
+```
+DEBUG app/app_buffer.c:98: 写数据成功解锁, data=##hello
+DEBUG app/app_device.c:171: 向设备文件写入数据成功: AT+MESH
+```
+设备文件末尾实际内容（`od -c`）：
+```
+A B C  A T + M E S H \0 # # h e l l o \r \n
+```
+
+### 踩到的四个坑
+
+1. **日志在 `AT+MESH` 后被截断**，不是 bug。`app/app_bt.c:84` 的 `memcpy(blue_data, "AT+MESH", 8)` 把字符串结尾的 `\0` 一起拷进去了，所以真实写出的字节是 `AT+MESH\0##hello\r\n`，NUL 把 printf 的输出截断了。这与 `app/app_bt.c:68` 注释里的协议样例 `41 54 2b 4d 45 53 48 00` 一致，**是有意为之**。
+2. **AT 配置指令会被写进设备文件**。因为 `app_bt_status` / `app_bt_rename` 等函数直接 `write(device->fd, ...)`，而设备文件就是普通文件、没有真模块消费它们。启动时那 52 字节的 `AT\r\n` `AT+NAMEatguigu\r\n` `AT+NETID1234\r\n` `AT+MADDR0001\r\n` 全留在文件里了。
+3. **一个核 100% 空转**。普通文件读到 EOF 后 `read()` 立刻返回 0，而 `app/app_device.c:104` 是 `while (device->is_running)` 死循环。功能不受影响，但白烧一个核。想避免就把设备文件换成 `mkfifo` 建的命名管道（`read()` 会阻塞）。
+4. **`daemon` 子命令别在本机跑**，理由见上一节（`EXE_NAME` 不存在 → 约 22 秒后触发 `reboot(RB_AUTOBOOT)`，加 `sudo` 跑会真重启）。
+
+### 分工说明
+用户 PC 主机上装的是 **LLCOM**（串口/MQTT 调试工具，是客户端不是 broker），所以在 LLCOM 里订阅 `gateway_to_remote` 就能看到上行 JSON、往 `remote_to_gateway` 发 JSON 就能触发下行。本机（Linux）没装 mosquitto 客户端，验证时用了一个裸 socket 手搓 MQTT 报文的小脚本（临时放在 `/tmp/mqtt_cli.py`，没进仓库）。
+
+## 一句话概括当前项目功能（2026-09-13 问答）
+
+**一句话**：基于全志 V3s（ARM Cortex-A7）的嵌入式 Linux 智能网关——把不具备联网能力的设备（BLE Mesh 蓝牙 / 串口）经「设备文件 ↔ 双缓冲数据管道 ↔ MQTT」双向桥接到云服务器，并自带守护进程与 OTA 远程升级能力。
+
+拆成三个子命令：
+- `./gateway app` —— 核心网关：读线程把设备原始数据经 `post_read` 钩子转成线协议帧进上行缓冲区，线程池取出后用 MQTT 发布；下行则 MQTT 回调经 `pre_write` 钩子（编成 `AT+MESH=...`）写回设备文件。插件式钩子让蓝牙/串口可切换。
+- `./gateway daemon` —— 守护进程：后台化、日志重定向到 `/home/root/gateway.log`、守护 2 个子进程。
+- `./gateway ota | update | version` —— OTA：比对远端版本号 → 下载 → 校验码比对 → 退出，由 `Init/S99gateway` 开机脚本用 `gateway.update` 替换旧程序。
+
+## ADDRESS / CLIENTID 从哪来（2026-09-13 问答）
+
+两行都在 `app/app_mqtt.h:4-5`，由 commit `77f05ca`（2026-07-01，app_mqtt_test）引入，是**照抄教程项目时手填的常量，不是从 broker 动态获取的**。
+
+**`ADDRESS "tcp://192.168.159.1:1883"`** —— 即 MQTT 服务器地址。
+- `192.168.159.1` 是 **VMware NAT（vmnet8）虚拟网卡的网关地址**，也就是开发者 PC 在这个虚拟网段里的地址。说明当年 mosquitto broker 就跑在电脑上，板子/虚拟机经 NAT 网段访问它（佐证见 note.md「不用板子直接跑」一节：该地址实测仍有一个活着的 broker，裸 socket CONNECT 能收到 CONNACK）。
+- 另外设备名 `AT+NAMEatguigu`（app_bt.c）表明这是**尚硅谷教程项目**，IP 是教学环境里老师 PC 的地址。
+- 格式由 Paho 规定：`MQTTClient_create(&client, ADDRESS, ...)` 的 serverURI 必须是 `协议://主机:端口`，此处即 TCP + 1883 标准 MQTT 端口。
+
+**`CLIENTID "b253ba38-daf6-4b37-984f-5d8fdc6a1cfb"`** —— 即 MQTT 客户端标识。
+- 这是一个**随机生成的 UUID v4**：第三段以 `4` 开头（版本位）、第四段以 `9` 开头（RFC4122 variant 位），符合 v4 规范。用 `uuidgen`、在线 UUID 生成器或 Paho 的自动生成都能得到这种串。
+- MQTT 协议只要求 clientId 在**同一 broker 上唯一**，内容本身无意义。同一个 clientId 重复连接会导致旧连接被 broker 踢下线，所以每个客户端要填不同的串。
+- 佐证：`Test/mqtt_test.c:5-6` 用的是 `...5d8fdc6a1cf` **a**（只差最后一位 f→a），显然是从上面那个 UUID 复制后改一位，好让测试客户端不把网关客户端踢掉。
+
+**换 broker 时改哪里**：`app/app_mqtt.h:4-5`（MQTT 地址/ID）、`OTA/ota_http.h:3-4`（OTA 服务器）。真机部署到别的局域网要改成目标网段实际地址；本机自测改成 `tcp://127.0.0.1:1883` 最省事。
+
+## app_mqtt.c 里的 static 函数是不是 Paho 库的（2026-09-13 问答）
+
+**结论：不是。** 那三个 static 函数（`delivered` / `msgarrvd` / `connlost`）是**我们自己写的代码**，只是名字和骨架抄自 Paho 官方示例。库真正提供的东西只有三样：
+
+1. **函数指针类型**（规定回调签名必须长这样）：`/usr/include/MQTTClient.h:360` `MQTTClient_messageArrived`、`:382` `MQTTClient_deliveryComplete`、`:399` `MQTTClient_connectionLost`
+2. **注册接口** `MQTTClient_setCallbacks(client, ctx, connlost, msgarrvd, delivered)` —— 把我们的函数指针交给库
+3. **初始化宏** `MQTTClient_message_initializer`(`:328`)、`MQTTClient_connectOptions_initializer`(`:963`)
+
+**调用方向是反的：库调我们。** Paho 内部接收线程 → `msgarrvd` → 我们注册的 `recv_callback` → app_bt 的下行钩子。
+
+### 「官方示例」在哪里
+
+Paho 把示例代码**原文贴在头文件的 doxygen `@code` 块里**，所以能直接对上看：
+- `/usr/include/MQTTClient.h:1660/1666/1676`（async publication example）与 `:1769/1775/1785`（async subscription example）里就有 `void delivered(...)` / `int msgarrvd(...)` / `void connlost(...)`。
+- 我们的 `connlost`（app_mqtt.c:67-71）几乎是逐字照抄示例 `:1676-1680` 的 `printf("\nConnection lost\n"); printf("     cause: %s\n", cause);`，只去掉了第二行的缩进空格。
+- 我们的 `msgarrvd` / `delivered` 保留了签名和骨架，把函数体换成了真实逻辑（调 `recv_callback`、`log_debug`）。
+
+### 顺带：ADDRESS/CLIENTID 的宏名也来自同一份示例
+
+示例里是 `#define ADDRESS "tcp://mqtt.eclipse.org:1883"`（`:1584`）、`#define CLIENTID "ExampleClientPub"`（`:1585`）、`#define QOS 1`、`#define TIMEOUT 10000L`（`:1588-1589`）——和 app_mqtt.h 的宏名、连 `QOS 1` / `TIMEOUT 10000L` 的取值都一模一样。我们只是把 ADDRESS 换成自己 PC 的 IP、CLIENTID 换成随机 UUID。
+
+### `static` 也不是库的要求
+
+对比 `Test/mqtt_test.c:14/18/28`：同样的三个回调**没有 static**（与示例一致）。app_mqtt.c 里是作者自己加的：
+- **函数加 static** = 内部链接，符号不出本文件，避免 `delivered`/`msgarrvd`/`connlost` 这种大众名跟别的 .c 撞符号。目前 makefile 里 app_mqtt.c 与 mqtt_test.c 从不一起链接（`mqtt_test` 只编 Test/mqtt_test.c），所以没暴露冲突；但 `gateway_test` 把 `$(OBJS)` 全链在一起，将来谁再写个同名非 static 函数就会重复定义报错。
+- **变量加 static**（`client` / `conn_opts` / `pubmsg` / `recv_callback`）= 模块级单例：这个模块只支持一个 MQTT 客户端连接，且 `conn_opts` 状态会在多次 init 之间累积保留（示例的做法，非库要求）。
+
+| 名字 | 类型 | 来源 | 属于 Paho 库？ |
+|------|------|------|----------------|
+| `delivered` | 函数 | 抄示例 `:1660`，函数体换成 log_debug | ✗ 我们的代码，被库回调 |
+| `msgarrvd` | 函数 | 抄示例 `:1666`，函数体换成调 `recv_callback` | ✗ 同上 |
+| `connlost` | 函数 | 抄示例 `:1676`，几乎逐字 | ✗ 同上 |
+| `client` / `conn_opts` / `pubmsg` | 变量 | 变量是示例同名；**初始化宏**来自库头文件 | 变量 ✗ / 宏 ✓ |
+| `recv_callback` | 变量 | 项目自己发明的（示例里没有） | ✗ |
+
+## static 的函数怎么还能被 MQTT 库调用（2026-09-13 问答）
+
+**一句话：`static` 管的是「名字能不能被链接器找到」，库调用靠的是「地址」，两码事，不矛盾。**
+
+### `static` 到底限制了什么
+
+文件作用域的 `static` = **内部链接（internal linkage）**，只影响**编译/链接期**：这个符号不进全局符号表，别的 .c 不能靠名字 `msgarrvd` 引用它。它**不限制运行时谁能调用** —— static 函数在 `.text` 段里照样有地址，把地址传给谁，谁就能调。
+
+### 实测证据：库根本不认识这些名字
+
+```
+$ nm -D /usr/lib/x86_64-linux-gnu/libpaho-mqtt3c.so | grep -i "msgarrvd\|connlost\|delivered"
+（无 —— 库完全不认识这些名字）
+$ nm -D …libpaho-mqtt3c.so | grep -i setCallbacks
+T MQTTClient_setCallbacks        ← 库只导出这一个注册接口
+```
+
+链接期的符号对比（`t`/`d`/`b` = 本地，`T` = 全局）：
+
+```
+$ nm app_mqtt.o          $ nm mqtt_test.o
+t msgarrvd               T msgarrvd        ← 同一个回调，有无 static 的差别
+t connlost               T connlost
+t delivered              T delivered
+b client / d conn_opts / d pubmsg
+U MQTTClient_setCallbacks  ← 库那头只认这个符号，从不认回调名
+```
+
+### 那库是怎么调到它们的
+
+靠**函数指针**，运行时传参：
+
+```c
+MQTTClient_setCallbacks(client, NULL, connlost, msgarrvd, delivered);  // app_mqtt.c:87
+```
+
+1. 编译时，`connlost` 等退化成"函数地址"，作为普通参数压栈 → 库在内部结构体里存下这三个指针；
+2. 运行时，Paho 的后台接收线程在报文到达时执行 `cb->msgArrived(...)` —— 调用的是**指针里的地址**，跟这个函数叫什么名字、是不是 static 毫无关系。
+3. 名字只在**注册那一瞬间**起作用（也就是 app_mqtt.c:87 这一行，编译器把名字解析成地址）；注册完之后名字就退场了。
+
+同类例子：`qsort` 的比较函数 `cmp`、`pthread_create` 的线程函数，都可以写成 static —— 库/内核照样调用它们。
+
+### 注释里的「自动」指什么
+
+指**不用自己写接收循环**：不需要手动 `MQTTClient_receive()` 轮询，Paho 自己的后台线程会在报文到达（`msgarrvd`）、QoS>0 收到 PUBACK（`delivered`）、心跳超时/连接断开（`connlost`）时触发。
+
+但「自动」≠「凭空」——**前提是必须先 `MQTTClient_setCallbacks()` 显式注册**，不注册库就永远不知道这些函数存在。所以更精确的注释写法是：**「由 Paho 后台线程通过 `MQTTClient_setCallbacks` 注册的函数指针回调」**。
+
+### 为什么作者要加 static
+
+对照 `Test/mqtt_test.c` 的同名回调是 `T`（全局）：`delivered`/`msgarrvd`/`connlost` 是大众名，不加 static 就占用了全局命名空间，将来和别的 .c 一起链接时容易重复定义（`gateway_test` 目标就是把 `$(OBJS)` 全链在一起的）。加 static 是「这是本文件的实现细节，别处别来找我」的声明，与「库会调我」并不冲突。
+
+---
+
+# 帧格式问答（2026-09-16）
+
+## 为什么 MAX_MESSAGE_SIZE 是 255
+
+**一句话：这个数不是"选的"，是 1 字节长度头能表示的上限，被协议写死了。**
+
+### 推导
+
+[app_buffer.c:92](app/app_buffer.c#L92) 长度头只占一个字节：
+
+```c
+w_buffer->ptr[w_buffer->len] = (unsigned char)data_len;  // 1 字节
+```
+
+| 项 | 值 |
+|----|-----|
+| 长度头宽度 | 1 字节 = 8 bit |
+| 可表示取值 | 2⁸ = 256 种，即 **0 ~ 255** |
+| 因此单条载荷上限 | **255 字节** |
+
+`data_len = 255` → 头字节写 255，读回还是 255，无损；
+`data_len = 256` → `(unsigned char)256` 截断成 `0`，接收方会把这一帧当成长度 0 的空帧，**后面的字节全部错位**，是静默的数据损坏而非报错。
+
+### 判定条件为什么用 `>` 而不是 `>=`
+
+```c
+if (data_len > MAX_MESSAGE_SIZE)   // 255 放行，256 拒绝 —— 正确
+```
+
+因为 255 本身是**合法可编码**的值，编不了的是 256。若写成 `>=`，恰好 255 字节的合法帧会被误拒。
+
+### 读侧是对称的
+
+[app_buffer.c:153](app/app_buffer.c#L153) `int data_len = r_buffer->ptr[0];`，`ptr` 是 `unsigned char *`（见第 13 节），0~255 原样读回，不会像 `signed char` 那样把 255 变 -1。
+
+### 想发更长的消息只能换协议
+
+255 是"1 字节定长头"的物理天花板，绕不开：
+
+| 方案 | 长度头 | 上限 |
+|------|--------|------|
+| 当前（1 字节定长） | 1 B | 255 |
+| 2 字节定长（uint16） | 2 B | 65535 |
+| 变长编码（varint / 高位置 1 续位） | 1~N B | 很大，且小包不浪费空间 |
+
+改造点只集中在两处：写头 [app_buffer.c:92](app/app_buffer.c#L92)、读头 [app_buffer.c:153](app/app_buffer.c#L153)，其余逻辑不动。
+
+### 顺带一个隐患：只设了上界没设下界
+
+```c
+if (data_len > MAX_MESSAGE_SIZE)   // 只拦上界
+```
+
+`data_len <= 0` 时拦不住，负值传给 `memcpy(..., data_len)` 会隐式转成 `size_t` 的巨数 → 段错误。稳妥写法：
+
+```c
+if (data_len <= 0 || data_len > MAX_MESSAGE_SIZE) return -1;
+```
+
+---
+
+# app_buffer.c 里的 malloc 问答（2026-09-16）
+
+## 三个 malloc 各分配了什么
+
+app_buffer.c 里一共 **3 处 malloc 调用点**，一次 `app_buffer_init` 实际执行 **5 次 malloc**（`sub_buffer_init` 被调两次）：
+
+| # | 位置 | 代码 | 分配的东西 | 大小（x86_64 实测） |
+|---|------|------|-----------|-------------------|
+| 1 | [app_buffer.c:16](app/app_buffer.c#L16) | `malloc(sizeof(SubBuffer))` | **元数据块**——只存"数据在哪/多大/用了多少" | 16 B |
+| 2 | [app_buffer.c:17](app/app_buffer.c#L17) | `malloc(total_size)` | **真正的数据区**——memcpy 最终落地的字节 | `total_size`（调用者决定） |
+| 3 | [app_buffer.c:32](app/app_buffer.c#L32) | `malloc(sizeof(Buffer))` | **顶层结构体**——两个子缓冲区指针 + 索引 + 两把锁 | 104 B |
+
+```c
+// 1 —— 分配"标签卡片"，里面还不存数据
+SubBuffer *sub_buffer = malloc(sizeof(SubBuffer));   // → SubBuffer *（16B 的壳）
+// 2 —— 分配"货架"，数据真正住这里
+sub_buffer->ptr = malloc(total_size);                // → void*，赋给 unsigned char *ptr
+// 3 —— 分配"总控台"，作为 app_buffer_init 的返回值交给调用者
+Buffer *buffer = malloc(sizeof(Buffer));             // → Buffer *（104B）
+```
+
+### 内存图
+
+```
+栈上局部变量              堆（5 块互不相干的内存）
+buffer ──────────→ ┌─────────────────────┐  ← malloc#3  (104 B)
+                   │ Buffer              │
+                   │  sub_buffers[0] ────┼──→ ┌──────────────┐ ← malloc#1  (16 B)
+                   │  sub_buffers[1] ────┼─┐  │ SubBuffer    │
+                   │  read_index  = 0    │ │  │  ptr ────────┼──→ [ total_size 字节 ] ← malloc#2
+                   │  write_index = 1    │ │  │  total_size  │
+                   │  read_lock          │ │  │  len = 0     │
+                   │  write_lock         │ │  └──────────────┘
+                   └─────────────────────┘ │  ┌──────────────┐ ← malloc#1' (16 B)
+                                           └─→│ SubBuffer    │
+                                              │  ptr ────────┼──→ [ total_size 字节 ] ← malloc#2'
+                                              └──────────────┘
+```
+
+### `sizeof` 为什么是这些数
+
+`SubBuffer`（64 位）= `ptr`(8) + `total_size`(4) + `len`(4) = **16 B**
+`Buffer`（64 位）= `sub_buffers[2]`(16) + `read_index`(4) + `write_index`(4) + `read_lock`(40) + `write_lock`(40) = **104 B**
+
+其中 `pthread_mutex_t` 在 x86_64 glibc 上是 40 字节（32 位 ARM 上指针 4 字节、mutex 24 字节，所以目标板 V3s 上这两个结构体会小得多）。实测偏移：
+
+```
+offsetof(sub_buffers)=0   read_index=16   write_index=20   read_lock=24   write_lock=64
+```
+
+### 三个 malloc 返回的都是"堆内存块的首地址"
+
+| 问题 | 答案 |
+|------|------|
+| 返回类型 | 都是 `void *`，即"这块内存从哪开始"的地址 |
+| 成功 | 非 NULL，指向堆上一块**可读写、内容未初始化（垃圾值）**的内存 |
+| 失败 | `NULL` |
+| 区别 | 只在于**赋给谁、当成什么类型用**——`SubBuffer *` / `unsigned char *` / `Buffer *` |
+
+关键：`malloc` 返回的是地址，不是"一个结构体"。刚分配出来的结构体字段全是垃圾，所以代码里紧接着逐字段赋值（`buffer->read_index = 0;` 等）——这不是"初始化"，是**往一块脏内存里写有效值**。
+
+名字相同（都叫 malloc）但三块内存职责完全不同：**壳（16B）管账、货架（total_size）存货、总控台（104B）管全局**。
+
+### 与 free 的配对
+
+5 次 malloc ↔ [app_buffer_free](app/app_buffer.c#L49) 里 5 次 free（2 个数据区 + 2 个 SubBuffer + 1 个 Buffer），配对正确。
+
+⚠️ 但两把锁只 `pthread_mutex_init` 了，从没 `pthread_mutex_destroy`。Linux 上默认锁不 destroy 不会泄漏内核资源，只是不严谨。
+
+## 隐患：三处 malloc 都没检查返回值
+
+```c
+static SubBuffer *sub_buffer_init(int total_size)
+{
+    SubBuffer *sub_buffer = malloc(sizeof(SubBuffer));   // 可能返回 NULL
+    sub_buffer->ptr = malloc(total_size);                // ← 上一行失败则此处解引用 NULL → 段错误
+    ...
+}
+```
+
+| 隐患 | 说明 |
+|------|------|
+| 不检查 NULL | 内存耗尽时 `malloc` 返回 NULL，`sub_buffer->ptr` 直接解引用 → 崩溃 |
+| 注释与实现不符 | [app_buffer.h:23](app/app_buffer.h#L23) 写"失败返回 NULL"，但 `sub_buffer_init` / `app_buffer_init` 里根本没有 `return NULL` 的代码路径 |
+
+改良写法：
+
+```c
+static SubBuffer *sub_buffer_init(int total_size)
+{
+    SubBuffer *sub_buffer = malloc(sizeof(SubBuffer));
+    if (sub_buffer == NULL) { log_error("malloc SubBuffer 失败"); return NULL; }
+    sub_buffer->ptr = malloc(total_size);
+    if (sub_buffer->ptr == NULL) { free(sub_buffer); return NULL; }   // 注意回滚
+    sub_buffer->total_size = total_size;
+    sub_buffer->len = 0;
+    return sub_buffer;
+}
+```
+
+---
+
+## 写缓冲区空间判断为什么这么写
+
+```c
+if (1 + data_len > w_buffer->total_size - w_buffer->len)   // app_buffer.c:84
+```
+
+**读作：要写的字节数 > 还能写的字节数 → 写不下。** 左边是「需求」，右边是「供给」。
+
+```
+┌───────────────────────────────────────────────┐
+│  已占用 len 字节  │      剩余 total_size-len    │
+└───────────────────────────────────────────────┘
+ 0                len                        total_size
+      ↑ 新帧追加位置：需要 1 + data_len 字节
+```
+
+### 左边为什么是 `1 + data_len`
+
+一条消息的物理长度 = **1 字节长度头 + data_len 字节载荷**：
+
+```c
+w_buffer->ptr[w_buffer->len] = (unsigned char)data_len;      // 头占 1 字节 (:92)
+memcpy(w_buffer->ptr + w_buffer->len + 1, data, data_len);   // 载荷 data_len 字节 (:93)
+w_buffer->len += data_len + 1;                               // 消耗 1 + data_len (:95)
+```
+
+这个 `1` 是最容易漏的——本项目早期就漏过（第 20 节）：`if (data_len > total_size - len)` 只比了载荷，12 字节缓冲区写 5B+6B 时实际需要 13 字节，越界 1 字节。写成 `1 + data_len > 剩余` 后，需要多少、还剩多少，两边单位一致，不容易再漏。
+
+### 右边为什么是 `total_size - len`
+
+因为这块缓冲区的使用方式决定了它**永远是「前缀占用 + 后缀空闲」**：
+
+| 操作 | 效果 |
+|------|------|
+| 写（[app_buffer_write](app/app_buffer.c#L70)） | 追加到 `ptr[len]` 起，占用区向前长 |
+| 读（[app_buffer_read](app/app_buffer.c#L166)） | `memmove` 把剩余数据整体前移，空闲区永远在尾部 |
+
+既然中间不会出现空洞，剩余空间就是简单的 `总量 − 已用`，不需要空闲链表。
+
+### 为什么是 `>` 而不是 `>=`
+
+相等 = **正好装满，是合法的**，必须放行。若写成 `>=`，恰好填满的场景会被误拒。
+
+以 `total_size = 12` 为例：
+
+| `len` | `data_len` | 需要 `1+data_len` | 剩余 `12-len` | 判定 | 结果 |
+|-------|-----------|------------------|--------------|------|------|
+| 0 | 11 | 12 | 12 | 12 > 12 假 | ✅ 通过，正好填满 |
+| 0 | 12 | 13 | 12 | 13 > 12 真 | ❌ 拒绝（且 12 > MAX 另说） |
+| 6 | 5 | 6 | 6 | 6 > 6 假 | ✅ 通过，正好填满 |
+| 6 | 6 | 7 | 6 | 7 > 6 真 | ❌ 拒绝 |
+| 12 | 0 | 1 | 0 | 1 > 0 真 | ❌ 拒绝（满） |
+
+### 这个检查必须在锁内做
+
+它读的 `w_buffer`（`write_index`）和 `w_buffer->len` 都是会被别人改的状态：
+
+| 字段 | 谁改 | 不改的后果 |
+|------|------|-----------|
+| `w_buffer->len` | 其他写者 | 读到过期值 → 算出的剩余空间偏大 → 真写入时越界 |
+| `write_index` | `swap_buffer`（也想拿 write_lock） | 拿到正在被交换的那块，写错对象 |
+
+代码里检查位于 `pthread_mutex_lock(&buffer->write_lock)` **之后**（[app_buffer.c:80-84](app/app_buffer.c#L80-L84)），顺序是对的——典型的「检查—使用」必须原子。
+
+### 等价写法与失败后果
+
+```c
+// 等价，但更容易漏掉 -1：
+if (data_len > w_buffer->total_size - w_buffer->len - 1)
+```
+
+仓库里选择前一种（需求 vs 供给）更直观。
+
+判满后返回 `-1`，两个调用方处理不一致：
+
+| 调用方 | 位置 | 行为 |
+|--------|------|------|
+| 上行读线程 | [app_device.c:117](app/app_device.c#L117) | **忽略返回值**，帧静默丢失，但仍照常投递 `send_task_func` → 该任务读到空缓冲区报「读缓冲区为空」 |
+| 下行 MQTT 回调 | [app_device.c:200-206](app/app_device.c#L200-L206) | 检查 `-1`，记日志并放弃投递 |
+
+另外，这里没有等待/重试/扩容机制——缓冲区满就是**丢帧**。当前 `up_buffer`/`down_buffer` 容量都是 1024 字节（[app_device.c:42-43](app/app_device.c#L42-L43)），单帧上限 255，理论上能堆 4 帧左右。
+
+---
+
+## 再讲一遍：为什么偏偏是 255（从零开始版）
+
+### 第一步：这个「1 字节」是谁定的
+
+长度头不是凭空长出来的，是**写数据时自己放进去的**一个字节：
+
+```c
+w_buffer->ptr[w_buffer->len] = (unsigned char)data_len;   // ← 一次只写 1 个字节
+```
+
+`= ` 左边是一个字节的格子（`unsigned char`），右边是长度值。**长度值必须塞进这一个格子里**，所以能塞多大，取决于这个格子有多大 —— 8 位，就这么多。
+
+### 第二步：8 位能表示的最大数是几
+
+这是最关键的误会点：
+
+> **2⁸ = 256 是「有多少个」，不是「最大是几」。**
+
+因为数从 **0** 开始：
+
+```
+0, 1, 2, 3, ……, 254, 255
+└──────── 一共 256 个 ────────┘
+                    最大是 255
+```
+
+**个数 = 256，最大值 = 256 − 1 = 255。**
+
+类比：一位十进制数字能表示 `0~9` 共 **10** 种，最大是 **9** 不是 10。8 位二进制同理：共 **256** 种，最大 **255**。
+
+### 第三步：用二进制看更直观
+
+```
+255 = 1111 1111   ← 8 个格子全占满，这就是极限
+256 = 1 0000 0000 ← 需要 9 位！只有 8 个格子，最高那位没地方放，掉了
+```
+
+### 第四步：实测（跑了个小程序验证）
+
+```
+payload=254  ->  头字节里存的是 254   二进制 11111110   OK
+payload=255  ->  头字节里存的是 255   二进制 11111111   OK
+payload=256  ->  头字节里存的是   0   二进制 00000000   **被截断**
+payload=257  ->  头字节里存的是   1   二进制 00000001   **被截断**
+```
+
+255 塞得进去，256 直接变成 0。所以 **255 不是作者挑的数字，是格子的物理上限** —— 就像你不能让一个两位数的显示屏显示 300。
+
+### 第五步：如果硬把 MAX_MESSAGE_SIZE 定义成 256 会怎样
+
+灾难链条（静默的数据错乱，不报错）：
+
+```
+data_len = 256
+  → 检查 256 > 256 为假      → 放行（以为是合法的）
+  → 头字节写入 (unsigned char)256 = 0
+  → 接收方读头，得到 0       → 认为这是一帧「长度 0」的空帧
+  → memmove 只前移 1 字节     → 把真正的数据当成了下一帧的长度头
+  → 后续整个缓冲区全部错位
+```
+
+所以规则是：**`MAX_MESSAGE_SIZE` 必须 ≤ 编码能表达的上限**。255 正好等于上限，取它既能拦住 256+ 的非法帧，又放行全部合法帧，是最划算的值（定成 128 就白白浪费一半可表示范围）。
+
+### 第六步：这个数字其实很眼熟
+
+同一个道理你早就见过：**RGB 每个通道 0~255**、`uint8_t` 范围 0~255、ASCII 码 0~255 —— 都是「1 字节 = 8 位 = 最大值 255」。不是巧合，是同一件事。
+
+### 通用公式
+
+| 长度头字节数 | 能表示范围 | 最大值 | 本项目 |
+|-------------|-----------|--------|--------|
+| 1 | 0 ~ 255 | **255** | ✅ 当前 |
+| 2 | 0 ~ 65535 | 65535 | 想发更长消息就改这个 |
+| 4 | 0 ~ 42 亿 | 4294967295 | |
+
+**最大值 = 2^(8 × 字节数) − 1**，永远是「2 的幂**减 1**」。
+
+---
+
+## 香橙派 3B 能不能直接跑（2026-09-17 问答）
+
+**结论：源码基本不用改，但「现在」放不上去。卡点不在代码，在工具链和系统配置。**
+
+### 一、先看目标板是什么
+
+| 项 | 香橙派 3B |
+|----|-----------|
+| SoC | **瑞芯微 RK3566**（注意：不是全志 H618，H618 是另一块板 Orange Pi Zero 3） |
+| CPU | 四核 64 位 **Cortex-A55** @1.8GHz |
+| 架构 | **aarch64**（64 位），内核 EL0 也支持 AArch32 |
+| 内存 | 2/4/8 GB LPDDR4/4x |
+| 系统 | 官方 Debian 11/12、Ubuntu 22.04/20.04 镜像，**systemd** |
+| 扩展口 | 40Pin（GPIO / UART / I2C / SPI / PWM） |
+
+> 关于 SoC 的更正：第一版笔记里误写成 H618/A53，实际 3B 是 RK3566/A55。架构结论（aarch64）不变，A55 同样是 ARMv8-A。
+
+### 二、最大的阻塞：编译这一环是断的
+
+**1. 现在编出来的是 x86-64，不是 ARM**
+
+`makefile:1` → `CC := gcc`，用本机 gcc 编，产物是 x86-64 ELF，板子上跑不了。
+
+**2. `toolchain/` 目录是残缺的**
+
+```
+$ find toolchain -type f | wc -l
+14
+```
+
+14 个文件**全是 `crt1.o` / `crti.o` 这类启动文件**，`find -executable` 一个都没有 —— 没有 gcc、没有 ld。这份工具链用不了。
+
+**3. 而且架构型号也不对：armhf ≠ aarch64**
+
+```
+arm-linux-gnueabihf  = ARM 32 位 + 硬浮点
+aarch64-linux-gnu    = ARM 64 位   ← 3B 要的是这个
+```
+
+RK3566 是 Cortex-A55（ARMv8-A），**硬件上**能执行 32 位指令，但**用户态**要有 32 位运行时才行：
+
+```
+跑 32 位程序需要  /lib/ld-linux-armhf.so.3   ← 纯 64 位 rootfs 里没有
+      还需要      armhf 版的 libpaho / libcurl / libcrypto
+```
+
+官方 Debian/Ubuntu 镜像是纯 64 位，这些东西都不在。→ 换 `gcc-aarch64-linux-gnu`。
+
+**4. `sysroot/` 也是空的**
+
+里面同样只有 crt 文件，没有目标机的 `.so`。交叉链接时缺库。最省事的做法是从板子上把 `/usr/lib`、`/lib`、`/usr/include` 拉下来当 sysroot。
+
+**5. 少链接了 pthread 和 rt**
+
+```makefile
+LLIBS := -lpaho-mqtt3c -lcurl -lcrypto     # 当前
+LLIBS := -lpaho-mqtt3c -lcurl -lcrypto -lpthread -lrt   # 交叉编译时要加
+```
+
+为什么本机能过？**glibc 2.34 是个分水岭**：
+
+| glibc 版本 | pthread / librt 在哪 | 要不要显式 -l |
+|-----------|---------------------|--------------|
+| < 2.34（Debian 11 = 2.31） | 独立的 `libpthread.so` / `librt.so` | **要** |
+| ≥ 2.34（Debian 12 = 2.36） | 已并进 `libc.so` | 不用（加了也没事） |
+
+本机是新 glibc 所以蒙混过关；老镜像上会直接报 `undefined reference to pthread_create`、`undefined reference to mq_open`。
+
+**6. makefile 没有可部署的构建目标**
+
+- 没有 `all`
+- 没有 README 里写的 `cross-compile`
+- 唯一的 `gateway_test` 是「编译 → 立刻运行 → `rm` 删掉」
+
+→ 产不出能拷到板子上的二进制，得先加一个 build 目标。
+
+### 三、板子上需要的依赖库
+
+| 库 | 来源 |
+|----|------|
+| `libcurl4` | OPi Debian 自带 |
+| `libssl` / `libcrypto` | OPi Debian 自带 |
+| `libpaho-mqtt3c.so.1` | **通常要自己交叉编译一份挪过去**，先 `apt-cache search paho` 看源里有没有 |
+
+### 四、串口设备名对不上（代码写死）
+
+`app/app_runner.h:3`
+
+```c
+#define DEVICE_FILE "/dev/ttyS1"
+```
+
+**3B 上根本没有 `/dev/ttyS1`：**
+
+```
+uart2_m0 →  /dev/ttyS2   调试串口（console），默认就占着 40pin 的第 8/10 脚，别抢
+40pin 上另外三组 UART 默认【关闭】，要手动开：
+   uart3-m0  →  /dev/ttyS3
+   uart7-m2  →  /dev/ttyS7
+   uart9-m2  →  /dev/ttyS9
+```
+
+开法：`/boot/orangepiEnv.txt` 里加一行，重启
+
+```
+overlays=uart3-m0          # 或 uart7-m2 / uart9-m2，看接哪组引脚
+```
+
+引脚对应（官方手册的 UART 测试表与引脚复用表对 uart7/uart9 的 TX/RX 标注有出入，以复用表为准）：
+
+| 节点 | overlay | TX | RX |
+|------|---------|----|----|
+| `/dev/ttyS3` | `uart3-m0` | 28 脚 | 27 脚 |
+| `/dev/ttyS7` | `uart7-m2` | 13 脚 | 16 脚 |
+| `/dev/ttyS9` | `uart9-m2` | 22 脚 | 29 脚 |
+
+⚠️ `uart3_m0` 和 `i2c3_m0` **引脚复用，只能二选一**。
+
+开完之后两种改法：
+
+1. 直接改宏 `DEVICE_FILE`（要重编译）
+2. 建软链 `/dev/ttyS1 -> /dev/ttyS7`（**代码零改动**，推荐调试期用）
+
+接线：蓝牙模块是 **3.3V 电平**，TX/RX **交叉接**、必须**共地**，千万别接 5V。
+
+权限：`/dev/ttyS*` 默认 `root:dialout 660`，程序用 root 跑（daemon 模式和 Init 脚本本来就是 root）。
+
+### 五、两个写死的 IP 要改
+
+| 位置 | 当前值 | 说明 |
+|------|--------|------|
+| `app/app_mqtt.h:4` | `tcp://192.168.159.1:1883` | 你 PC 的网段，板子要能 ping 通 |
+| `OTA/ota_http.h:3` | `http://192.168.0.104:8000/fileinfo.json` | **另一个网段**，必须改 |
+| `OTA/ota_http.h:4` | `http://192.168.0.104:8000/download/gateway` | 同上 |
+
+### 六、开机自启要换写法
+
+`Init/S99gateway` 是 **SysV 风格 + `start-stop-daemon`**，而 3B 是 **systemd**。
+
+systemd 的 `systemd-sysv-generator` 还兼容 `/etc/init.d` 脚本（要加 LSB 头 + `update-rc.d` 注册），但直接写 `.service` 更稳。
+
+### 七、不用担心的部分
+
+**性能** —— 4 核 A55 @1.8GHz + 2GB 起步，本项目是：线程池 + 1KB 双缓冲 + 少量 MQTT 报文，占用可以忽略。瓶颈完全不在算力。
+
+**源码可移植性** —— 全程标准 POSIX/Linux API：
+
+```
+termios     串口
+pthread     线程 / 互斥锁
+mq_*        POSIX 消息队列
+socket      MQTT 底层
+```
+
+没有 x86 汇编、没有架构判断分支，**源码层面零改动就能编 aarch64**。
+
+### 八、动手清单
+
+| # | 事项 | 状态 |
+|---|------|------|
+| 1 | 装 `gcc-aarch64-linux-gnu` | ⬜ |
+| 2 | 从板子拉 sysroot（含 paho/curl/openssl 的 aarch64 库） | ⬜ |
+| 3 | makefile 加 `cross-compile` 目标 + 补 `-lpthread -lrt` | ⬜ |
+| 4 | 板子上装/编译 `libpaho-mqtt3c` | ⬜ |
+| 5 | `orangepiEnv.txt` 开 UART，确认 `/dev/ttySx` | ⬜ |
+| 6 | 改 `DEVICE_FILE` 或建软链 | ⬜ |
+| 7 | 改 MQTT / OTA 两个 IP | ⬜ |
+| 8 | 换 systemd service | ⬜ |
+
+**一句话总结：代码没问题，缺的是 aarch64 交叉编译工具链 + 板子上的依赖库 + 打开 UART，补上这三样就能跑。**
+
+---
+
+## 移植到香橙派 3B：具体操作步骤（2026-09-17）
+
+### 总览
+
+| 步骤 | 在哪做 | 耗时 | 能不能跳过 |
+|------|--------|------|-----------|
+| 0 确认架构 | 板子 | 1 min | 不能 |
+| 1 装依赖 | 板子 | 5 min | 不能 |
+| 2 开 UART | 板子 | 5 min + 重启 | 不能 |
+| 3 改三处配置 | PC | 2 min | 不能 |
+| 4 加 makefile 目标 | PC | 5 min | 不能 |
+| 5 编译 | PC 或板子 | 10 min | 不能 |
+| 6 部署运行 | 两边 | 5 min | 不能 |
+| 7 systemd 自启 | 板子 | 5 min | 可以先跳过 |
+
+> 本机自测基线：源码树用 `gcc ... -lpaho-mqtt3c -lcurl -lcrypto -lpthread -lrt` 编译，零警告通过，`./gateway version` 输出 `当前版本号: 3.1.0`。
+
+---
+
+### 第 0 步：确认板子架构
+
+```bash
+uname -m
+cat /etc/os-release | head -3
+```
+
+| 输出 | 含义 | 后续用的编译器 |
+|------|------|--------------|
+| `aarch64` | ✅ 3B 官方镜像的正常值 | `aarch64-linux-gnu-gcc` |
+| `armv7l` | 刷的是 32 位镜像 | `arm-linux-gnueabihf-gcc` |
+
+**这一步决定了后面所有工具链的选择，一定先做。**
+
+---
+
+### 第 1 步：板子装依赖
+
+```bash
+sudo apt update
+sudo apt install -y build-essential libpaho-mqtt-dev libcurl4-openssl-dev libssl-dev
+```
+
+验证（两个路径都要有输出）：
+
+```bash
+ls /usr/lib/aarch64-linux-gnu/libpaho-mqtt3c.so* /usr/include/MQTTClient.h
+```
+
+**装不上怎么办**：老镜像的源里可能没有 `libpaho-mqtt-dev`（Ubuntu 20.10 以前都没有）。那就源码编译：
+
+```bash
+sudo apt install -y git cmake
+git clone https://github.com/eclipse/paho.mqtt.c.git
+cd paho.mqtt.c
+cmake -Bbuild -DPAHO_WITH_SSL=TRUE -DPAHO_BUILD_SHARED=TRUE -DPAHO_BUILD_STATIC=FALSE .
+cmake --build build -j4
+sudo cmake --install build
+sudo ldconfig
+```
+
+`libcurl4-openssl-dev` 和 `libssl-dev` 官方源里一直都有，不用担心。
+
+---
+
+### 第 2 步：打开 UART
+
+```bash
+sudo vim /boot/orangepiEnv.txt
+```
+
+加一行（按实际接线选一组）：
+
+```
+overlays=uart3-m0
+```
+
+⚠️ 两个坑：
+1. 如果文件里**已经有** `overlays=` 行，要在**那一行后面追加**，不能新加第二行 `overlays=`（后者会覆盖前者）。
+2. 别用 40pin 的 8/10 脚 —— 那是 `uart2_m0`，被系统当调试串口占着。
+
+重启：
+
+```bash
+sudo reboot
+```
+
+回来后确认节点出现：
+
+```bash
+ls -l /dev/ttyS*
+```
+
+**握手自测**（拿杜邦线短接该 UART 的 TX 和 RX）：
+
+```bash
+sudo apt install -y python3-serial
+python3 -m serial.tools.miniterm /dev/ttyS3 115200
+```
+
+敲字符能回显 = 通了，`Ctrl+]` 退出。
+
+---
+
+### 第 3 步：改三处配置
+
+| 文件 | 行 | 改成 |
+|------|----|------|
+| `app/app_runner.h` | 3 | `#define DEVICE_FILE "/dev/ttyS3"` |
+| `app/app_mqtt.h` | 4 | broker 的真实 IP |
+| `OTA/ota_http.h` | 3、4 | OTA 服务器 IP（暂时不玩 OTA 可不改） |
+
+改完在 PC 上 `ping 192.168.159.1` 确认 broker 可达（换成你实际的 IP）。
+
+---
+
+### 第 4 步：给 makefile 加构建目标
+
+**现状**：没有 `all`、没有 `gateway`、没有 `cross-compile`，唯一的 `gateway_test` 是「编译 → 立刻运行 → `rm` 删掉」，产不出可部署的二进制。
+
+在 makefile **末尾**追加：
+
+```makefile
+# ── 本机编译（x86-64，PC 上自测用）──────────────
+gateway: main.c $(OBJS)
+	$(CC) $(CFLAGS) $^ -o $@ $(IPATHS) $(LLIBS) -lpthread -lrt
+
+# ── 交叉编译（香橙派 3B / aarch64）──────────────
+CROSS_CC    := aarch64-linux-gnu-gcc
+CROSS_ROOT  := $(CURDIR)/sysroot-aarch64
+CROSS_FLAGS := --sysroot=$(CROSS_ROOT) -g -O0 -Wall
+CROSS_LIBS  := -lpaho-mqtt3c -lcurl -lcrypto -lpthread -lrt
+CROSS_LD    := --sysroot=$(CROSS_ROOT) \
+               -Wl,-rpath-link=$(CROSS_ROOT)/usr/lib/aarch64-linux-gnu \
+               -Wl,-rpath-link=$(CROSS_ROOT)/lib/aarch64-linux-gnu
+
+cross-compile: main.c $(OBJS)
+	$(CROSS_CC) $(CROSS_FLAGS) $^ -o gateway-aarch64 $(IPATHS) $(CROSS_LIBS) $(CROSS_LD)
+```
+
+**为什么必须显式写 `-lpthread -lrt`**：宿主 glibc ≥2.34 已经把这两个并进 `libc.so`，所以 PC 上不加也能过；板子上若是 Debian 11（glibc 2.31）或 Ubuntu 20.04（2.28）就会报 `undefined reference to pthread_create` / `mq_open`。加上在两种环境下都安全。
+
+---
+
+### 第 5 步：编译
+
+#### 路线 A：板上原生编译（推荐先走这条）
+
+把源码传上去（排除掉用不着的）：
+
+```bash
+cd ~/桌面/gateway
+rsync -av --exclude=.git --exclude=toolchain --exclude=sysroot \
+  --exclude=Test --exclude=app_device_test \
+  ./ orangepi@<板子IP>:~/gateway/
+```
+
+板子上：
+
+```bash
+cd ~/gateway
+make gateway
+./gateway version          # 冒烟测试
+```
+
+**为什么推荐先走这条**：这个项目一共 16 个 .c 文件、三千多行，4 核 A55 @1.8GHz 编它也就十几秒。省掉整个 sysroot 的折腾，能最快验证「代码本身有没有问题」。
+
+#### 路线 B：PC 交叉编译（课程要求的正规做法）
+
+**5B.1 装工具链**
+
+```bash
+sudo apt install -y gcc-aarch64-linux-gnu
+aarch64-linux-gnu-gcc --version
+```
+
+**5B.2 从板子拉 sysroot**
+
+```bash
+cd ~/桌面/gateway
+mkdir -p sysroot-aarch64
+rsync -avz root@<板子IP>:/lib/        sysroot-aarch64/lib/
+rsync -avz root@<板子IP>:/usr/include/ sysroot-aarch64/usr/include/
+rsync -avz root@<板子IP>:/usr/lib/     sysroot-aarch64/usr/lib/
+```
+
+> 板子的 `/lib` 是指向 `/usr/lib` 的软链，rsync 源路径带尾斜杠会直接展开成内容，不用特殊处理。
+
+**5B.3 编译并验证架构**
+
+```bash
+make cross-compile
+file gateway-aarch64       # 应显示 ARM aarch64
+```
+
+---
+
+### 第 6 步：部署运行
+
+```bash
+scp gateway-aarch64 root@<板子IP>:/usr/bin/gateway
+ssh root@<板子IP> "chmod +x /usr/bin/gateway && /usr/bin/gateway app"
+```
+
+**必须用 root** —— `/dev/ttyS*` 默认是 `root:dialout 660`。
+
+联调验证：
+
+| 方向 | 操作 | 期望 |
+|------|------|------|
+| 上行 | 串口侧发数据 | PC 上 `mosquitto_sub -h <broker> -t gateway_to_remote` 收到 |
+| 下行 | 往 `remote_to_gateway` 发 | 串口侧收到 |
+
+---
+
+### 第 7 步：开机自启（systemd）
+
+`Init/S99gateway` 是 SysV 写法，3B 是 systemd，建议换掉。
+
+新建 `/etc/systemd/system/gateway.service`：
+
+```ini
+[Unit]
+Description=Gateway Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gateway daemon
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now gateway
+systemctl status gateway
+journalctl -u gateway -f
+```
+
+---
+
+### 排查表
+
+| 现象 | 原因 | 处理 |
+|------|------|------|
+| `打开设备文件失败: /dev/ttyS1` | 设备名没改 / UART 没开 | 回第 2、3 步 |
+| `undefined reference to pthread_create` | 缺 `-lpthread` | 第 4 步已加 |
+| `undefined reference to mq_open` | 缺 `-lrt` | 第 4 步已加 |
+| `cannot find -lpaho-mqtt3c` | 没装 paho dev 包 | 回第 1 步 |
+| 交叉编译报 `skipping incompatible ...` | 混进了宿主机的 .so | 检查 `-I`/`-L` 有没有宿主路径 |
+| `ping` 不通 broker | 网段不对 | 改 `app_mqtt.h` |
+| 串口读写没反应 | TX/RX 没交叉接 / 没共地 | 检查接线 |
+
+---
+
+## 工具链到底用哪个（2026-09-17 追问）
+
+### 结论
+
+```
+aarch64-linux-gnu-gcc        ← 就这个
+```
+
+对应 Ubuntu 包：
+
+```bash
+sudo apt install -y gcc-aarch64-linux-gnu
+```
+
+本机（Ubuntu 22.04 jammy）源里的版本是 **GCC 11.2.0**（`4:11.2.0-1ubuntu1`），装完会有：
+
+| 路径 | 是什么 |
+|------|--------|
+| `/usr/bin/aarch64-linux-gnu-gcc` | 编译器 |
+| `/usr/bin/aarch64-linux-gnu-{ld,as,objdump,strip}` | 配套 binutils |
+| `/usr/aarch64-linux-gnu/` | **工具链自带的精简 sysroot**（只有 glibc） |
+
+自动带上的依赖：`binutils-aarch64-linux-gnu`、`libc6-dev-arm64-cross`。
+
+### 为什么是它
+
+```
+香橙派 3B
+  └─ RK3566
+      └─ Cortex-A55
+          └─ ARMv8-A
+              └─ aarch64（64 位）
+```
+
+对应工具链三元组就是 `aarch64-linux-gnu-`。官方 Debian / Ubuntu 镜像全是 64 位，没有例外。
+
+### 关键：apt 装的工具链**不够**
+
+`/usr/aarch64-linux-gnu/` 里**只有 glibc**，没有 `libpaho-mqtt3c`、`libcurl`、`libcrypto` 的 aarch64 版本。
+
+所以还得补一步 —— 从板子上把库拉下来当额外 sysroot：
+
+```bash
+rsync -avz root@<板子IP>:/usr/lib/     sysroot-aarch64/usr/lib/
+rsync -avz root@<板子IP>:/usr/include/ sysroot-aarch64/usr/include/
+```
+
+然后编译时 `--sysroot=$(CURDIR)/sysroot-aarch64`。
+
+> 另一条路是 `dpkg --add-architecture arm64` 装 `libpaho-mqtt-dev:arm64`，但 Ubuntu 上 arm64 包要走 ports 源，配起来更麻烦，不推荐。
+
+### 哪些别用
+
+| 工具链 | 为什么不行 |
+|--------|-----------|
+| ❌ 项目里的 `toolchain/arm-linux-gnueabihf` | ① **32 位**，3B 是 64 位；② **残缺** —— 只剩 14 个 `crt*.o`，`bin/`、`cc1`、`libgcc.a` 全没了，跑不起来 |
+| ❌ apt 的 `arm-linux-gnueabihf-gcc` | 架构不对，除非刷了 32 位镜像 |
+| ❌ Rockchip 官方 SDK 的 buildroot 工具链 | 能用，但那是给内核/uboot 用的，配起来远比 apt 装的麻烦，对纯用户态程序没必要 |
+
+### 如果走「板上原生编译」路线
+
+**PC 上一个工具链都不用装**，板子自带：
+
+```bash
+sudo apt install -y build-essential      # 在板子上执行
+```
+
+板子上的 gcc 编出来的天然就是 aarch64，不存在 sysroot 问题。项目才 16 个 .c 文件，A55 编十几秒。
+
+### 装完怎么验证
+
+```bash
+# 1. 三元组对不对
+aarch64-linux-gnu-gcc -dumpmachine
+# 期望输出：aarch64-linux-gnu
+
+# 2. 自带 sysroot 在哪
+aarch64-linux-gnu-gcc -print-sysroot
+# 期望输出：/usr/aarch64-linux-gnu
+
+# 3. 实际编一个，看产物架构
+echo 'int main(void){return 0;}' > /tmp/t.c
+aarch64-linux-gnu-gcc /tmp/t.c -o /tmp/t
+file /tmp/t
+# 期望：ELF 64-bit LSB executable, ARM aarch64 ...
+```
+
+第 3 条能过 = 工具链本身没问题。之后编译报错就只会是**缺 paho/curl/openssl 的 aarch64 库**，不会是工具链的锅。
+
+---
+
+## 交叉编译完整流程：PC 编译 → 板子运行（2026-09-17）
+
+### 全景图
+
+```
+┌─ PC (x86-64 Ubuntu) ──────────────┐      ┌─ 板子 (aarch64) ──────┐
+│                                   │      │                       │
+│  gcc-aarch64-linux-gnu            │      │  运行库               │
+│         ↓                         │      │  (/usr/lib/           │
+│  make cross-compile               │      │   aarch64-linux-gnu/) │
+│         ↓                         │      │        ↑              │
+│  gateway-aarch64 ──── scp ───────────────→ /usr/bin/gateway      │
+│         ↑                         │      │        ↓              │
+│  sysroot-aarch64 ←──── rsync ──────────── /usr/include /usr/lib  │
+│  (编译时的"参考库")                │      │  (dev 包)             │
+└───────────────────────────────────┘      └───────────────────────┘
+```
+
+**为什么要 sysroot**：PC 上的 aarch64 工具链只自带 glibc，没有 paho/curl/openssl 的 aarch64 版本。链接时必须能看到这些 `.so`，所以要从板子上把它们抄一份过来。
+
+---
+
+### 第 1 步：板子上装依赖（必须先做，sysroot 从这里来）
+
+```bash
+# 在板子上执行
+sudo apt update
+sudo apt install -y libpaho-mqtt-dev libcurl4-openssl-dev libssl-dev libc6-dev
+```
+
+- `libc6-dev` **必须有** —— sysroot 里要有 `crt1.o` / `crti.o` / `libc.so` 链接脚本，否则交叉链接会报 `cannot find crt1.o`
+- 装 `-dev` 包会自动带上运行库，所以板子上不用再单独装运行时
+
+验证：
+
+```bash
+ls /usr/lib/aarch64-linux-gnu/libpaho-mqtt3c.so* /usr/include/MQTTClient.h
+```
+
+---
+
+### 第 2 步：PC 上装交叉工具链
+
+```bash
+sudo apt update
+sudo apt install -y gcc-aarch64-linux-gnu
+```
+
+验证三连（能过就说明工具链本身没问题）：
+
+```bash
+aarch64-linux-gnu-gcc -dumpmachine      # → aarch64-linux-gnu
+aarch64-linux-gnu-gcc -print-sysroot    # → /usr/aarch64-linux-gnu
+
+echo 'int main(void){return 0;}' > /tmp/t.c
+aarch64-linux-gnu-gcc /tmp/t.c -o /tmp/t && file /tmp/t
+# → ELF 64-bit LSB executable, ARM aarch64 ...
+```
+
+---
+
+### 第 3 步：从板子拉 sysroot 到 PC
+
+```bash
+cd ~/桌面/gateway
+mkdir -p sysroot-aarch64
+
+B=root@<板子IP>
+
+rsync -avz --copy-unsafe-links $B:/usr/include/ sysroot-aarch64/usr/include/
+rsync -avz --copy-unsafe-links $B:/usr/lib/     sysroot-aarch64/usr/lib/
+rsync -avz --copy-unsafe-links $B:/lib/         sysroot-aarch64/lib/
+```
+
+**`--copy-unsafe-links` 是干嘛的**：板子上有些头文件是**绝对路径软链**，比如
+
+```
+/usr/include/openssl/opensslconf.h  →  /usr/include/aarch64-linux-gnu/openssl/opensslconf.h
+```
+
+这种软链搬到 PC 上会指向 PC 的 `/usr/include/...`（不存在或指错版本）。`--copy-unsafe-links` 让 rsync 把这些软链**直接复制成真实文件**，做出来的 sysroot 才是自包含的。
+
+体积：`/usr/lib` 复制过来大概几百 MB，一次性的事。
+
+传完检查有没有残留的坏软链：
+
+```bash
+find sysroot-aarch64 -xtype l | head
+```
+
+有输出就说明还有软链指向板子上的绝对路径，需要处理。
+
+---
+
+### 第 4 步：编译
+
+makefile 里已经加好了目标（本次新增）：
+
+```makefile
+gateway: $(SRCS)
+	$(CC) $(CFLAGS) $^ -o $@ $(IPATHS) $(LLIBS)
+
+CROSS_CC    := aarch64-linux-gnu-gcc
+CROSS_ROOT  := $(CURDIR)/sysroot-aarch64
+CROSS_FLAGS := --sysroot=$(CROSS_ROOT) -g -O0 -Wall
+CROSS_LD    := -Wl,-rpath-link=$(CROSS_ROOT)/usr/lib/aarch64-linux-gnu \
+               -Wl,-rpath-link=$(CROSS_ROOT)/lib/aarch64-linux-gnu
+
+cross-compile: $(SRCS)
+	$(CROSS_CC) $(CROSS_FLAGS) $^ -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
+	@file gateway-aarch64
+```
+
+执行：
+
+```bash
+make cross-compile
+```
+
+预期最后一行输出：
+
+```
+gateway-aarch64: ELF 64-bit LSB executable, ARM aarch64, ...
+```
+
+看它到底依赖了哪些 `.so`：
+
+```bash
+aarch64-linux-gnu-readelf -d gateway-aarch64 | grep NEEDED
+```
+
+应该能看到 `libpaho-mqtt3c.so.1`、`libcurl.so.4`、`libcrypto.so.3`、`libc.so.6`。
+
+---
+
+### 第 5 步：部署运行
+
+```bash
+scp gateway-aarch64 root@<板子IP>:/usr/bin/gateway
+ssh root@<板子IP> 'chmod +x /usr/bin/gateway && /usr/bin/gateway app'
+```
+
+**不用配 `rpath`** —— 板子的库就在 `/usr/lib/aarch64-linux-gnu/`，本来就在 `ld.so` 的默认搜索路径里。
+
+---
+
+### 关键提醒：`DEVICE_FILE` 是编译期常量
+
+`app/app_runner.h` 的 `#define DEVICE_FILE` 是**宏**，编译时就被替换掉了。所以：
+
+```
+改设备名 → 必须重新编译 → 再 scp
+```
+
+不能指望在板子上改配置生效。同理 `app_mqtt.h` 的 broker IP、`OTA/ota_http.h` 的 URL 也都是宏。
+
+---
+
+### 交叉编译专属排查表
+
+| 现象 | 原因 | 处理 |
+|------|------|------|
+| `找不到 sysroot: .../sysroot-aarch64` | 没做第 3 步 | 先 rsync |
+| `cannot find crt1.o` / `Scrt1.o` | 板子没装 `libc6-dev` | 板子上装完重新 rsync |
+| `cannot find -lpaho-mqtt3c` | sysroot 里没有该 .so | 检查板子装了 `libpaho-mqtt-dev` 没 |
+| `skipping incompatible ...libpaho...` | 混进了 PC 的 x86-64 库 | `-L` 路径写错，检查有没有指到宿主机目录 |
+| `undefined reference to X509_...` | 库的链接顺序不对 | 调整 `-l` 顺序，被依赖的放后面 |
+| `file` 显示 `x86-64` | 用错编译器 | 确认走的是 `cross-compile` 不是 `gateway` |
+| 板子上跑报 `No such file or directory` | **32/64 位不匹配**，或目标机缺库 | `file` 确认是 ARM aarch64；`readelf -d` 看缺哪个 |
+
+---
+
+### 顺带发现的一个警告（未修）
+
+```bash
+make gateway
+# app/app_pool.c: In function 'thread_func':
+# app/app_pool.c:24:1: warning: no return statement in function returning non-void [-Wreturn-type]
+```
+
+`app/app_pool.c:15` 的 `thread_func` 返回类型是 `void *`，但函数体是 `while(1)` 死循环、末尾没有 `return`。
+
+对照 `app/app_device.c` 里其他线程函数（`read_thread_func`、`send_task_func`）末尾都写了 `return NULL;`，这里漏了。补一行即可消除警告。
+
+---
+
+## `-lcrypto` 是什么库（2026-09-17）
+
+### 一句话
+
+`-lcrypto` = 链接 **OpenSSL 的 libcrypto**。`-l` 是链接选项前缀，`crypto` 是库名，链接器去找 `libcrypto.so`（动态）或 `libcrypto.a`（静态）。
+
+### OpenSSL 的两个库怎么分工
+
+| 库 | 链接选项 | 职责 |
+|---|---|---|
+| libssl | `-lssl` | TLS/SSL 协议本身 —— 握手、证书校验、加密通道 |
+| **libcrypto** | **`-lcrypto`** | **底层密码学算法** —— 不涉及网络 |
+
+`libcrypto` 提供的能力：摘要（SHA1/SHA256/MD5）、对称加密（AES/DES）、非对称（RSA/ECC）、大数运算（BN）、随机数（`RAND_bytes`），以及统一封装这些算法的 **EVP 高层接口**。
+
+**依赖方向是单向的**：`libssl` 依赖 `libcrypto`，反过来不成立。所以只做哈希/加解密/签名、不碰网络时，只链 `-lcrypto` 就够。
+
+### 本项目为什么需要它
+
+`OTA/ota_version.c:6` 引入 `<openssl/evp.h>`，用 EVP 接口算固件文件的 SHA1：
+
+```c
+#include <openssl/evp.h>
+
+EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+EVP_DigestInit_ex(ctx, EVP_sha1(), NULL);      // 选择 SHA1 算法
+while ((bytesRead = fread(buffer, 1, bufSize, file)) > 0)
+    EVP_DigestUpdate(ctx, buffer, bytesRead);  // 流式喂数据，32KB 一块
+EVP_DigestFinal_ex(ctx, hash, &hashLen);       // 取出最终结果
+EVP_MD_CTX_free(ctx);
+```
+
+**为什么要分块喂**：固件几十 MB，一次读进内存不现实。`EVP_DigestUpdate` 可以反复调用，内部维护中间状态，这正是 EVP 接口存在的意义（等价于命令行的 `sha1sum 文件名`）。
+
+算出的哈希与云端 OTA 接口返回的 `md5` / `sha1` 字段比对，不一致说明下载的固件损坏/被篡改，不能刷。
+
+### 坑：`libssl-dev` 这个包名有误导性
+
+Ubuntu/Debian 上：
+
+- `libssl-dev` —— 装**头文件 + `libcrypto.so` 符号链接**（给链接器用的）
+- `libssl3` —— 装 `libcrypto.so.3` / `libssl.so.3`（运行时要的实体）
+
+```
+/usr/lib/x86_64-linux-gnu/libcrypto.so    -> libcrypto.so.3   ← dev 包提供，链接器认这个
+/usr/lib/x86_64-linux-gnu/libcrypto.so.3                      ← 运行时库
+```
+
+**只有 `.so.3` 没有 `.so` 时会报 `cannot find -lcrypto`** —— 链接器不认带版本号的文件名。
+
+**交叉编译同理**：板子上必须先 `sudo apt install libssl-dev`，再 rsync 出 sysroot。否则 sysroot 里只有 `libcrypto.so.3`，交叉链接直接报 `cannot find -lcrypto`。
+
+验证 sysroot 里有没有：
+
+```bash
+ls sysroot-aarch64/usr/lib/aarch64-linux-gnu/libcrypto.so*
+# 必须看到 libcrypto.so 这个软链接才算齐
+```
+
+### `-l` 的顺序为什么重要
+
+GNU ld **从左到右**扫描，遇到未定义符号会去**后面**的库里找：
+
+```makefile
+$(CC) $^ -o gateway $(IPATHS) $(LLIBS)
+#     └─ 源文件/目标文件在前      └─ 库在后 ✓
+```
+
+库写在源文件前面，符号还没被引用到，库会被直接跳过，最终报一片 `undefined reference to EVP_...`。
+
+被依赖的库要放**更后面**：`-lssl -lcrypto`（libssl 依赖 libcrypto），写反了同样报错。本项目只用了 EVP，不涉及 libssl，所以只写 `-lcrypto` 即可。
+
+### 顺带一提：libcurl 也依赖 libcrypto
+
+`-lcurl` 走 https 时需要 crypto 做 TLS。但 curl 是**动态**依赖 libcrypto，运行时由 `libcurl.so` 自己加载，不会因为你写了 `-lcurl` 就自动满足对 `EVP_*` 的直接引用 —— 代码里显式调了 OpenSSL API，就必须显式 `-lcrypto`。
+
+## `app_device.c` 里的 “device” 指什么设备？（2026-09-18）
+
+### 一句话
+
+**不是某个型号的设备，是「串口下游设备」的抽象接口层。** 本项目里它具体落在 `/dev/ttyS1` 上，挂着的是一块**蓝牙 mesh 模块**。
+
+### 证据链：从抽象到具体
+
+```
+app/app_runner.h:3     #define DEVICE_FILE "/dev/ttyS1"
+       ↓
+app/app_runner.c:21    Device *device = app_device_init(DEVICE_FILE);
+       ↓
+app/app_bt.c:23        app_bt_init(device);   ← 把「跟谁说话」注入进来
+```
+
+`app_device.h:11` 自己写得很清楚：`char *filename; // 设备文件 接收了下游设备发过来数据的文件` —— 它只管「有个文件描述符可以读写」，不关心对面是蓝牙、4G 还是传感器。
+
+### 关键设计：`post_read` / `pre_write` 两个钩子
+
+`Device` 结构体里留了两个函数指针，这是整层的分界线：
+
+| 钩子 | 方向 | 干什么 | 谁实现的 |
+|---|---|---|---|
+| `post_read` | 设备 → MQTT | 把设备吐出来的**字节流**解析成内部统一的「字符数组消息」 | `app_bt_postRead` |
+| `pre_write` | MQTT → 设备 | 把内部消息**打包**成设备认的帧格式 | `app_bt_preWrite` |
+
+所以 `app_device.c` 里看到的全是 `1 2 3 XX abc`（`conn_type id_len msg_len id msg`）这种**统一消息格式**，看不到任何蓝牙协议细节。
+
+真正的蓝牙味儿在 `app_bt.c`：
+
+- 收：`f1 dd` 固定头 → 校验长度 → 剥出 `MADDR(2) + 数据`
+- 发：`AT+MESH` 固定头 + 对端 MADDR + 数据 + `\r\n`
+
+`app_bt_init()` 还顺手在**同一个 fd** 上做了 termios 配置（`app_serial_init` → `cfmakeraw`、9600 试探 → 切 115200、最后改回阻塞模式），这也说明了 device 的本质就是**一个串口**。
+
+### 结论
+
+- 「设备」= 通过 `/dev/ttyS1` 与之通信的**下游设备**，当前实现是蓝牙 mesh 模块（支持 `AT+MESH` / `AT+MADDR` / `AT+NETID` 的那款）
+- 换成别的下游设备，只要新写一版 `post_read` / `pre_write` 并 `app_device_init(新路径)`，`app_device.c` 一行都不用改
+- 一旦要换串口（比如 `/dev/ttyS0`），改的是 `app/app_runner.h:3` 的 `DEVICE_FILE` —— 这是**编译期常量**，改完必须重新交叉编译再部署，不是改配置文件就行
+
+## 香橙派 3B 板载蓝牙能不能用这个程序？（2026-09-18）
+
+**结论：不能。** 板载蓝牙芯片和本程序要的模块，在**协议层、驱动层、设备节点**三层全部对不上。
+
+### 一、程序期望的是什么
+
+`app_bt.c` 全程在跟对面说 **ASCII 文本 AT 指令**：
+
+| 函数 | 发出的指令 | 等待的应答 |
+|---|---|---|
+| `app_bt_status` | `AT\r\n` | `OK\r\n` |
+| `app_bt_rename` | `AT+NAMEatguigu\r\n` | `OK\r\n` |
+| `app_bt_setNetId` | `AT+NETID1234\r\n` | `OK\r\n` |
+| `app_bt_setmaddr` | `AT+MADDR0001\r\n` | `OK\r\n` |
+| `app_bt_setBraudRate` | `AT+BAUD<字符>\r\n` | `OK\r\n` |
+| `app_bt_reset` | `AT+RESET\r\n` | `OK\r\n` |
+| 收发数据 | `AT+MESH` + MADDR + data + `\r\n` | — |
+
+`app_bt.c:145` 的 `wait_ack` 直接 `read(fd, buf, 4)` 然后 `memcmp(buf, "OK\r\n", 4)` —— 这是**纯文本协议**。
+
+所以它要的是**外挂的、自带 AT 固件的私有协议蓝牙 mesh 透传模块**（市面常见的那种 "蓝牙 mesh 组网模块"）。
+
+### 二、香橙派 3B 板载的是什么
+
+| 项 | 香橙派 3B |
+|---|---|
+| SoC | RK3566 |
+| 板载 WiFi/BT | v1.1：Spreadtrum/Unisoc **UWE5622**（CDW-20U5622）；v2.1：换成 **AP6256** |
+| BT 节点 | v1.1：**`/dev/ttyBT0`**（`sprd-mtty` 节点，不是 `/dev/ttyS*`）；v2.1 无此节点 |
+| 驱动 | `sprdbt_tty` + `sprdwl_ng`（v2.1 是 brcm 系） |
+| 初始化 | 开机跑 `hciattach_opi -s 1500000 /dev/ttyBT0 sprd`（服务 `orangepi3b-sprd-bluetooth.service`） |
+| 应用访问 | BlueZ（D-Bus / `AF_BLUETOOTH` socket） |
+
+**无论哪个批次，它都是标准蓝牙控制器**，串口上跑的是 **HCI H4 二进制包**（`0x01` 命令 / `0x04` 事件），不是 ASCII 文本。
+
+### 三、三层对不上
+
+| 维度 | 本程序 | 板载芯片 |
+|---|---|---|
+| 串口协议 | ASCII `AT+...` | **HCI 二进制包** |
+| 谁管串口 | 应用自己 `open` + `termios` | **内核蓝牙栈 + BlueZ**（独占） |
+| 固件/校准 | 模块自带出厂固件 | 驱动启动时下 `.hcd` + NVRAM |
+| 应用接口 | 裸 fd `read`/`write` | D-Bus / `AF_BLUETOOTH` |
+| 节点 | `/dev/ttyS1`（写死） | `/dev/ttyBT0` 等 |
+
+**实际会怎么挂**：
+
+1. `init_bt` → `app_bt_status` 往串口写 `AT\r\n`
+2. 芯片收到的字节不符合 HCI 包头格式 → 丢弃（或回一个二进制 Error 事件）
+3. `wait_ack` 永远读不到 `"OK\r\n"` → 返回 -1
+4. `init_bt` 末尾再判一次 `app_bt_status() != 0` → `log_error("蓝牙初始化失败")`，返回 -1
+
+把 `DEVICE_FILE` 改成 `/dev/ttyBT0` **也没用** —— 那个节点被 `hciattach_opi`/BlueZ 独占，raw open 拿不到有意义的字节流。
+
+### 四、更深的坑：mesh 语义不是一回事
+
+即使改用 BlueZ API 重写，**语义也不等价**：
+
+| | 本程序（私有 mesh 模块） | BlueZ |
+|---|---|---|
+| 寻址 | **MADDR** 16 位短地址，`ff ff` = 群发 | 无此概念（BD_ADDR / Mesh 地址是另一套） |
+| 组网 | `AT+NETID` 划组 | BLE 连接，或 SIG Mesh 配网 |
+| 数据模型 | 裸字节**透传** | **GATT**（连接 + 特征读写/通知）或 **SIG Mesh**（`bluetooth-meshd`，元素/模型/发布订阅） |
+
+所以不是"换个接口调用"，是**换一套通信范式**。
+
+### 五、两条路
+
+#### 路线 A（推荐）：继续用外挂模块，接到 40pin 的 UART
+
+- `app_bt.c` **一行不用改**，只改 `app/app_runner.h:3` 的 `DEVICE_FILE`
+- 用 overlay 开一组 UART（`/boot/orangepiEnv.txt`）：
+
+| 节点 | overlay | TX 脚 | RX 脚 |
+|---|---|---|---|
+| `/dev/ttyS3` | `uart3-m0` | 28 | 27 |
+| `/dev/ttyS7` | `uart7-m2` | 13 | 16 |
+| `/dev/ttyS9` | `uart9-m2` | 22 | 29 |
+
+  ⚠️ `uart3_m0` 与 `i2c3_m0` **引脚复用，只能二选一**
+  ⚠️ `uart2_m0` 是调试串口（console），别抢
+
+- 接线：模块 TX→板 RX、模块 RX→板 TX、GND 共地，**注意 3.3V 电平**（模块若是 5V TTL 要加电平转换，RK3566 IO 不耐 5V）
+- 前提条件：外挂模块的出厂波特率要能配上 `init_bt` 的 **9600 握手 → 切 115200** 流程
+
+#### 路线 B：改用板载蓝牙 → 是重写，不是改宏
+
+需要做：
+
+1. 换通信层：libdbus/libsystemd（走 BlueZ D-Bus API）或 raw HCI socket（`socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI)`）
+2. **`app_device.c` 的模型整个作废**：蓝牙不走 tty，`fd + termios + read_thread` 那套用不了，`post_read`/`pre_write` 语义要推翻重写
+3. 自己设计组网/寻址方案替代 MADDR + NETID
+4. makefile 加 `-ldbus-1` / `-lsystemd`，板子上补依赖
+
+**工程量远超此前"移植到香橙派 3B 源码基本不用改"的评估** —— 那个结论只在**继续用外挂模块**的前提下成立。
+
+### 一句话
+
+> 这个程序要的是**外挂的 AT 指令 mesh 模块**；香橙派 3B 板载的是**标准 HCI 蓝牙控制器**。
+> 想用板载的，等于重写整个蓝牙层；想省事，就用 40pin 外挂模块 + 改 `DEVICE_FILE` 一个宏。
+
+## 该买什么蓝牙模块（2026-09-18）
+
+**结论：JDY-24M**（深圳骏德 JDY 系列，淘宝约 10~20 元/个）。代码里的 AT 指令是**指纹级**的，能唯一锁定型号。
+
+### 指纹比对
+
+| 代码里的写法 | 出处 | JDY-24M 手册 |
+|---|---|---|
+| `BT_BAUD_9600 = '4'` / `BT_BAUD_115200 = '8'` | `app/app_bt.h:7-8` | `AT+BAUD` 参数表 4=9600、8=115200 ✅ |
+| `AT+NETID1234` | `app/app_bt.c:204` | NETID 0000~FFFF ✅ |
+| `AT+MADDR0001` | `app/app_bt.c:215` | MADDR 0001~FFFF ✅ |
+| `AT+MESH` | `app/app_bt.c:84` | MESH 发数据 ✅ |
+| 帧头 `f1 dd` | `app/app_bt.c:9` | 接收格式 `F1 DD ...` ✅ |
+| `ff ff` 群发 | `app/app_bt.c:70` | FFFF = 广播 ✅ |
+| 3.3V | — | 工作电压 1.9~3.6V ✅ |
+
+> **最硬的指纹是那对波特率枚举值 `'4'` / `'8'`** —— 波特率参数表各模块不通用，这对值就是 JDY/HC 系的编码方式。
+
+### 别买错系列
+
+| 型号 | 能不能用 |
+|---|---|
+| **JDY-24M** | ✅ 要的就是它 |
+| JDY-10M | ❌ 也支持 mesh，但数据帧是 `AA`/`BB` 格式，不是 `F1DD` |
+| JDY-23 / JDY-25M | ⚠️ 25M 也是 mesh，帧格式不同，要核对 |
+
+采购关键词：`JDY-24M 蓝牙mesh`。
+
+### 比模块本身更容易漏的东西
+
+1. **至少买 2 个** —— mesh 要有对端才能验证收发，1 个只能测 AT 指令
+2. **USB-TTL 串口线**（CH340/CP2102，**3.3V 版**）—— 先在 PC 上用 LLCOM 手动验证再接板子
+3. 杜邦线 + 就近一颗 100µF 电容（别从排针末端细走线取电）
+
+### 到手先做这件事（代码里没做）
+
+`init_bt`（`app/app_bt.c:95`）**从头到尾没发 `AT+ROLE5`**，但 JDY-24M 出厂默认不是 MESH 模式，必须手动配一次：
+
+```
+AT+ROLE5        → OK     进入 MESH 模式（代码里缺这一步）
+AT+NETID1234    → OK     组网 ID，同组必须一致
+AT+MADDR0001    → OK     短地址，同组内必须唯一
+AT+RESET        → OK     重启保存
+```
+
+配置存在模块 flash，之后代码那几条 AT 指令就够用了。**两个模块 NETID 相同、MADDR 不同**（一个 `0001`、一个 `0002`）。
+
+### 两个不用纠结的点
+
+**波特率**：出厂默认有说 9600 有说 115200，批次不一。但代码两种都能过 —— 9600 走正常握手；115200 首次 `app_bt_status` 失败后会跳到 `app/app_bt.c:112` 直接切到 115200，末尾那次 `app_bt_status` 复检照样通过。
+
+**`AT+MESH` 后面那个 `\0`**：`app/app_bt.c:84` 把字符串结尾的 NUL 一起拷进去了（`41 54 2b 4d 45 53 48 00`）。注释写了这是**固定头部的一部分**，别"顺手修掉"。
+
+### 买不到怎么办
+
+`post_read`/`pre_write` 就是为换模块设计的。拿这份代码当规格书，买之前让卖家给 AT 指令手册，核对五点：`AT+MESH`、`AT+NETID`、`AT+MADDR`、`AT+BAUD4|8`、`F1DD` 帧头。五项全中才能不改代码。
+
+---
+
+## 砍掉蓝牙改成纯串口，以及「这个项目有什么意义」（2026-09-18）
+
+### 一、砍掉蓝牙：改动量比想象的小得多
+
+蓝牙被**完全隔离在 `app/app_bt.c` 一个文件**里，通过 `Device` 结构体的两个函数指针接进来（`app/app_device.h:18-19`）：
+
+```
+app_device.c   ← 完全设备无关，只管 fd + 缓冲区 + 线程，一行都不用改
+      ↑ post_read / pre_write（接缝）
+app_bt.c       ← 唯一蓝牙相关文件
+```
+
+**注意区分两个文件，别一起删：**
+
+| 文件 | 内容 | 砍蓝牙后 |
+|---|---|---|
+| `app/app_serial.c` | 纯 termios 配置（波特率/校验/停止位/阻塞/raw） | ✅ **留**，完全通用，跟蓝牙无关 |
+| `app/app_bt.c` | 蓝牙私有协议（AT 指令 + F1DD 分帧） | 🔄 换成 `app_uart.c` |
+
+改动清单：
+
+1. `app/app_runner.c:23` 删掉 `app_bt_init(device);`
+2. 新写 `uart_post_read` / `uart_pre_write`，装配到 `device->post_read` / `device->pre_write`
+3. `app/app_runner.h:3` 的 `DEVICE_FILE` 改成 40pin 上开的那个 UART
+4. `app_message.c` / `app_mqtt.c` / `app_pool.c` / `app_buffer.c` —— **一行不动**
+
+### 二、⚠️ 坑：钩子不能简单设成 NULL
+
+直觉上"不用钩子 = 裸透传"，但 `app_device.c:109` / `:149` 的判空之后，原始字节会直接冲进 `app_message_charsToJson`：
+
+```c
+char connection_type = chars[0];   // 无条件当 3 字节头读
+int id_len  = chars[1];
+int msg_len = chars[2];
+char id_chars[id_len];             // VLA，尺寸失控
+char msg_chars[msg_len];
+memcpy(id_chars, chars + 3, id_len);   // 越界读（chars 只有 128 字节）
+```
+
+**后果**：栈越界读 + 往 MQTT 发垃圾，大概率段错误。
+
+**所以那 3 字节头（`conn_type id_len msg_len`）是应用层线协议，不是蓝牙的。** 它被 `app_message.c` 无条件依赖，砍蓝牙不能砍它。
+
+### 三、关键认知：`post_read` 的真正职责是「分帧」
+
+串口是**字节流**，没有"包"的概念。`app_bt_postRead` 干的事，一半是解蓝牙（`f1dd` 头），**另一半是分帧**：
+
+```c
+// app/app_bt.c:41-55
+if (memcmp(read_buf + i, fix_header, 2) == 0) {   // 找固定头
+    if (buf_len < read_buf[2] + 3) return 0;      // 长度不够 → 等下一批
+    ...                                            // 够了 → 切出一个完整的包
+}
+```
+
+换成裸串口，**这活儿还得有人干**。这是串口网关最核心的技术问题 —— 定界。常见方案：
+
+| 方案 | 做法 | 典型用例 |
+|---|---|---|
+| 固定头 + 长度 | `F1DD` + len + payload | 本项目蓝牙；很多工业模组 |
+| 分隔符 | 以 `\r\n` 结尾 | AT 指令、多数传感器 ASCII 协议 |
+| 定长 | 每个包固定 N 字节 | 电表 DL/T645（可变长）、老式仪表 |
+| 超时分帧 | 静默 ≥3.5 字符时间即断帧 | **Modbus RTU** |
+| 转义/字节填充 | 转义 0x7E 等特殊字节 | SLIP / PPP |
+
+### 四、这个项目到底有什么意义
+
+#### 网关存在的理由
+
+一句话：**下游设备没有联网能力，上游云只认一种语言，中间必须有人翻译。**
+
+拆开看：
+
+1. **下游设备做不到**：几十 KB RAM 的 MCU 跑不了 TCP/IP + TLS + MQTT，装不下证书，断线重连得自己写
+2. **上游云不认**：云只认 MQTT/JSON
+3. **中间还得干一堆脏活**：
+
+| 脏活 | 本项目对应模块 |
+|---|---|
+| 协议转换（裸字节 ↔ JSON） | `app_message.c` |
+| 分帧 | `app_bt.c` 的 `post_read` |
+| 速率不匹配（下游突发 vs MQTT 吞吐） | `app_buffer.c` 双缓冲 + `app_pool.c` 线程池 |
+| 连接保持 / 重连 | `app_mqtt.c` 的 `connlost` 回调 |
+| 断网缓存 | （本项目只有双缓冲，无持久化） |
+| OTA 远程升级 | `OTA/ota_version.c` |
+| 崩了自动拉起 | `daemon/` + systemd |
+| 多设备聚合共用一条上行链路 | `Device` 结构 + `post_read` 钩子 |
+
+#### 本项目具体在干什么
+
+```
+[蓝牙 mesh 设备群] ~~BLE mesh~~> [JDY-24M] <--串口--> [香橙派3B] <--MQTT--> [云]
+                                          DEVICE_FILE              TOPIC_PUSH/PULL
+```
+
+`atguigu` = 尚硅谷，这是培训课程项目。所以意义有两层：
+
+- **工程意义**：一个 MQTT 网关 / DTU 的真实形态
+- **教学意义**：把嵌入式 Linux 核心技能串成一个完整项目 —— 文件 IO/termios、多线程+线程池+同步、生产者消费者（双缓冲）、网络编程+MQTT、函数指针/插件式架构、守护进程/信号、交叉编译/移植、OTA、systemd
+
+### 五、砍掉蓝牙后，项目还有意义吗？**更有意义**
+
+砍掉蓝牙后它变成 **串口服务器 / DTU（Data Transfer Unit）**。这不是"简化版教学玩具"，而是**工业物联网里出货量最大的网关形态**：
+
+- 有人物联网 USR-DR 系列、亿佰特、汉枫、摩莎
+- 典型链路：串口设备（PLC / 电表 / 传感器 / 老机床）→ DTU → 云
+
+**产业现实**：中国有海量的存量设备只有 RS485 / RS232 口，**DTU 就是把这些设备"上网"的唯一途径**。所以砍掉蓝牙不是失去意义，是**回到了网关最本质、最主流的形态**。
+
+### 六、具体怎么改
+
+**方案：保留线协议，只换传输层**
+
+```c
+// 新建 app/app_uart.c，替换 app_bt.c 的角色
+static int uart_post_read(char *data, int len)
+{
+    // 你的分帧规则：找自己定的帧头 / 等 \r\n / 超时断帧
+    // 输出必须是 3 字节头格式：conn_type id_len msg_len id msg
+}
+
+static int uart_pre_write(char *data, int len)
+{
+    // 反向：把 3 字节头格式包成下游设备认的帧
+}
+
+int app_uart_init(Device *device)
+{
+    app_serial_init(device);          // ← 复用 app_serial.c，纯通用 termios
+    app_serial_setBraudRate(device, BR_115200);
+    device->post_read  = uart_post_read;
+    device->pre_write  = uart_pre_write;
+    return 0;
+}
+```
+
+**最省事的版本**：如果下游就是块单片机/传感器，**保持 3 字节线协议不变**，只把自己定的分帧规则写进 `uart_post_read`。这样 `app_message.c` / `app_mqtt.c` / `app_pool.c` / `app_buffer.c` 全都一行不动。
+
+**没有硬件也能先验证**：用 `socat` 造一对虚拟串口，一个当"板子"、一个当"下游设备"：
+
+```bash
+socat -d -d pty,raw,echo=0 pty,raw,echo=0
+# 输出两个 /dev/pts/N，把 DEVICE_FILE 指过去
+```
+
+## 实施步骤：砍掉蓝牙改通用串口（2026-09-18）
+
+> 详细设计见 `~/.claude/plans/steady-toasting-sutherland.md`。本节是**照着做**的操作清单。
+> ⚠️ 修正之前的说法：我此前说「`app_device.c` 一行不用改」是**错的**，见步骤 7。
+
+### 步骤总览与顺序
+
+```
+1. 新建 app/app_uart.h          ← 先定配置宏（数据格式的真相都在这）
+2. 新建 app/app_uart.c          ← 分帧核心（最大块）
+3. 改 makefile（3 处引用 + 新目标）
+4. 新建 Test/app_uart_test.c    ← 单元测试
+5. 跑 make app_uart_test 验证    ← ★ 检查点：不碰生产路径就能验证
+6. 改 app/app_runner.h / .c     ← 接上生产路径
+7. 改 app/app_device.c（drain 循环）
+8. 改 Test/app_device_test.c
+9. app/app_bt.c / .h 停用
+10. 跑 make gateway 编译通过     ← ★ 检查点
+11. socat 虚拟串口端到端        ← ★ 检查点
+12. 交叉编译上板
+```
+
+---
+
+### 步骤 1 — 新建 `app/app_uart.h`
+
+配置宏**全部用 `#ifndef` 包裹**（否则 `-D` 会被头文件覆盖且**静默失效**，PC 上调试半天找不到原因）。
+
+```c
+/* ── 分帧模式（唯一的总开关）── */
+#define UART_FRAME_MODE_HEADER_LEN  1
+#define UART_FRAME_MODE_DELIMITER   2
+#ifndef UART_FRAME_MODE
+#define UART_FRAME_MODE  UART_FRAME_MODE_HEADER_LEN   /* ← 接真设备时改这里 */
+#endif
+
+/* ── 线协议公共 ── */
+#ifndef UART_CONN_TYPE      /* 上行 JSON 的 conn_type，保持 1 与旧行为一致 */
+#define UART_CONN_TYPE  1
+#endif
+#ifndef UART_ID_LEN         /* payload 头部多少字节是设备 id，0 = 无 id 概念 */
+#define UART_ID_LEN     2
+#endif
+#ifndef UART_TAIL_LEN       /* 帧尾固定字节数（CRC 等），不进入 msg */
+#define UART_TAIL_LEN   0
+#endif
+
+/* ── 模式 1：固定头 + 长度 ── */
+#ifndef UART_HEADER
+#define UART_HEADER     "\xAA\x55"
+#endif
+#define UART_HEADER_LEN ((int)(sizeof(UART_HEADER) - 1))
+#ifndef UART_LEN_OFFSET     /* 长度字段相对帧首的偏移 */
+#define UART_LEN_OFFSET 2
+#endif
+#ifndef UART_LEN_BYTES      /* 长度字段宽度：1 / 2 / 4 */
+#define UART_LEN_BYTES  1
+#endif
+#ifndef UART_LEN_BIG_ENDIAN
+#define UART_LEN_BIG_ENDIAN 1
+#endif
+#ifndef UART_LEN_ADJUST     /* 整帧总长 = 长度字段值 + 本值，见下方语义表 */
+#define UART_LEN_ADJUST 3
+#endif
+#define UART_PAYLOAD_OFFSET (UART_LEN_OFFSET + UART_LEN_BYTES)
+
+/* ── 模式 2：分隔符 ── */
+#ifndef UART_DELIMITER
+#define UART_DELIMITER  "\r\n"
+#endif
+#define UART_DELIM_LEN  ((int)(sizeof(UART_DELIMITER) - 1))
+
+/* ── 容量与串口参数 ── */
+#ifndef UART_RX_BUF_SIZE
+#define UART_RX_BUF_SIZE  1024
+#endif
+#ifndef UART_WIRE_MAX       /* 钩子出口上限，必须 ≤ app_device.c 的 buffer[128] */
+#define UART_WIRE_MAX     124      /* 留 4 字节余量，不顶格 128 */
+#endif
+#define UART_RX_FRAME_MAX (UART_WIRE_MAX - 3 - UART_ID_LEN)
+#ifndef UART_BAUD_RATE
+#define UART_BAUD_RATE    BR_115200
+#endif
+#ifndef UART_PARITY
+#define UART_PARITY       Parity_NONE
+#endif
+#ifndef UART_STOP_BITS
+#define UART_STOP_BITS    SB_1
+#endif
+
+int  app_uart_init(Device *device);
+int  app_uart_postRead(char *data, int len);
+int  app_uart_preWrite(char *data, int len);
+void app_uart_reset(void);        /* 清空分帧状态，给测试/重连用 */
+```
+
+头文件 `#include "app_serial.h"` 即可（它内部已经 include 了 `app_device.h`，能拿到 `Device` 和三个枚举）。
+
+#### `UART_LEN_ADJUST` 的语义 —— 配错就是永久错位
+
+统一约定 **整帧总长 = 长度字段值 + `UART_LEN_ADJUST`**：
+
+| 下游协议的约定 | `UART_LEN_ADJUST` |
+|---|---|
+| 长度字段 = payload 字节数（最常见） | `UART_PAYLOAD_OFFSET + UART_TAIL_LEN` = 3 |
+| 长度字段 = 整帧字节数 | `0` |
+| 长度字段 = 帧头之后的字节数 | `UART_HEADER_LEN + UART_LEN_BYTES` = 3 |
+
+---
+
+### 步骤 2 — 新建 `app/app_uart.c`
+
+写之前先记住 **`post_read` 的三条契约**（`app_device.c` 依赖它们）：
+
+1. 返回 **>0** = 有效长度；返回 **0** = 「数据不完整，等下一批」；返回 **-1** = 错误
+2. 解析结果要**原地写回 `data` 参数**
+3. **绝不能返回 >124 的长度** —— `read_thread_func` 的 `buffer` 只有 128 字节
+
+#### 2.1 状态与辅助函数
+
+```c
+static unsigned char rx_buf[UART_RX_BUF_SIZE];   /* 刻意用 unsigned：杜绝符号陷阱 */
+static int rx_len = 0;
+
+static void rx_drop(int n);        /* 丢掉最前面 n 字节（memmove） */
+static void rx_keep_tail(int keep);/* 只保留末尾 keep 字节 */
+static int  rx_find(const char *pat, int pat_len, int from);
+static int  wire_pack(char *out, const unsigned char *payload, int payload_len);
+```
+
+`wire_pack` 是**唯一的出口**，必须保证硬不变量 `out[1] + out[2] + 3 == 返回值`：
+
+- `payload_len < UART_ID_LEN` → 丢帧（连 id 都装不下）
+- `3 + payload_len > UART_WIRE_MAX` → 丢帧（**绝不返回超长值**）
+- 全用 `memmove`（源目标可能重叠）
+- **禁用一切 `str*` 函数**（msg 是二进制，可能含 `0x00`）
+
+#### 2.2 两种分帧实现（共同骨架）
+
+关键是要写成**一个循环**，这样一次调用能处理粘包：
+
+```
+loop:
+  找帧头/分隔符
+    找不到 → rx_keep_tail(N-1); return 0      // 半包，等下一批
+               模式2额外：rx_len > UART_RX_FRAME_MAX → 整块丢弃重同步
+  找到 → 丢掉它之前的垃圾（模式1）
+  解析长度（严格按 unsigned 解析）
+  长度非法 → rx_drop(1); continue             // ⚠️ 只丢 1 字节，不能整块清空
+  长度不足 → return 0                          // 半包
+  切帧 → wire_pack()
+  无论该帧是否被丢弃，都必须 rx_drop(整帧长度) // 消费与丢弃都要前移
+  命中 → return out_len
+```
+
+**三个容易写错的地方**：
+
+- `rx_keep_tail(N-1)` **不能省** —— 不然 `AA 55` 或 `\r\n` 正好被切在两次 `read` 之间就**永久**认不出（典型的「实验室好的、现场偶发」）
+- 长度非法时**只丢 1 字节**重新找头，**不能整块清空**（清空会吞掉后面真正的帧）
+- 空帧（`msg_len == 0 && id_len == 0`）直接丢弃，**永不返回 0 长度** —— 0 是「半包」的保留值，且 0 长度帧会让 `charsToJson` 去读未初始化栈内存
+
+#### 2.3 `app_uart_postRead` 入口
+
+```c
+int app_uart_postRead(char *data, int len)
+{
+    if (len > 0) {
+        if (len > UART_RX_BUF_SIZE - rx_len) {
+            log_error("累积缓冲已满(%d)，丢弃最老的一半", rx_len);
+            rx_drop(rx_len / 2);        /* 丢老保新，靠重同步自愈 */
+        }
+        memcpy(rx_buf + rx_len, data, len);
+        rx_len += len;
+    }
+    if (rx_len == 0) return 0;
+    /* len == 0 是合法输入：没有新字节，只是再从残留里榨一帧（给 drain 循环用）*/
+    ...按 UART_FRAME_MODE 分发...
+}
+```
+
+#### 2.4 `app_uart_preWrite`
+
+输入 `conn_type id_len msg_len id msg`，输出串口帧，**原地 `memmove` 写回 `data`**：
+
+- **id 不剥**，按 `UART_ID_LEN` 宽度写回 payload 头部（不足补 0、超出截断），保证帧结构恒定 —— 不能让云端 JSON 多给几个字节就把对端帧结构搞乱
+- 模式 2 **必须补分隔符**，否则对端无法分帧
+- **必须做输入自洽校验** `3 + id_len + msg_len <= len`（旧 `app_bt_preWrite` 只查 `len < 6`，会越界读）
+- 输出帧超过 `UART_WIRE_MAX` → 返回 -1
+- ⚠️ **发送缓冲必须是栈数组**：`app_pool_init(5)` 起了 5 个工作线程，`write_task_func` 会**并发**调用 `pre_write`，static 缓冲会串数据（旧代码用 VLA 侥幸躲过，新实现要写清）
+
+#### 2.5 `app_uart_init`
+
+```c
+app_uart_reset();                          /* 清上次运行的残留 */
+app_serial_init(device);                   /* ← 完全复用 app_serial.c，不要动它 */
+app_serial_setBraudRate(device, UART_BAUD_RATE);
+app_serial_setParity(device, UART_PARITY);
+app_serial_setStopBits(device, UART_STOP_BITS);
+app_serial_setBlock(device, 1);            /* 阻塞读 VMIN=1，读线程不空转 */
+tcflush(device->fd, TCIOFLUSH);
+device->post_read  = app_uart_postRead;
+device->pre_write  = app_uart_preWrite;
+log_debug("设备文件: %s mode=%d", device->filename, UART_FRAME_MODE);
+```
+
+`app_serial_init` 内部会先设 9600 再被改成 115200，一次无谓中间态，无害。
+
+---
+
+### 步骤 3 — 改 `makefile`
+
+三处独立引用**都要改**（漏一处就是 undefined reference）：
+
+| 行 | 改法 |
+|---|---|
+| L10 | `app_bt := app/app_bt.h app/app_bt.c` → `app_uart := app/app_uart.h app/app_uart.c` |
+| L24 | `OBJS` 里的 `$(app_bt)` → `$(app_uart)` |
+| L65 | `app_device_test` 依赖链里的 `$(app_bt)` → `$(app_uart)` |
+
+新增目标：
+
+```make
+# 分帧单元测试：默认模式 + 强制两种模式各编一遍
+app_uart_test: Test/app_uart_test.c $(app_uart) $(app_serial) $(log)
+	-$(CC) $^ -o $@ -IThirdparty -Iapp
+	-./$@
+	-rm $@
+app_uart_test_hdr: Test/app_uart_test.c $(app_uart) $(app_serial) $(log)
+	-$(CC) $^ -o $@ -IThirdparty -Iapp -DUART_FRAME_MODE=1
+	-./$@
+	-rm $@
+app_uart_test_delim: Test/app_uart_test.c $(app_uart) $(app_serial) $(log)
+	-$(CC) $^ -o $@ -IThirdparty -Iapp -DUART_FRAME_MODE=2
+	-./$@
+	-rm $@
+
+# PC 自测：宏覆盖设备文件（配合 socat）
+gateway-pc: $(SRCS)
+	$(CC) $(CFLAGS) -DDEVICE_FILE='"/tmp/ttyGW"' $^ -o gateway $(IPATHS) $(LLIBS)
+```
+
+`gateway:`（板子用）**不动**，取头文件默认值。`.PHONY` 补上新增的目标。
+
+---
+
+### 步骤 4 — 新建 `Test/app_uart_test.c`
+
+风格沿用现有测试（不引入断言框架），用极简 `CHECK` 宏 + 计数器，最后打印 `PASS n / FAIL m`（现有测试只打印日志，看不出对错）。
+
+直接调用 `app_uart_postRead` / `app_uart_preWrite` / `app_uart_reset`，字节序列硬编码进数组 —— **这是唯一能精确控制「半包/粘包/逐字节」的层，PTY 做不到**。
+
+#### 模式 1 用例
+
+| 用例 | 期望 |
+|---|---|
+| 完整单帧 | 返回 11，三字节头 + id/msg 逐字节正确 |
+| **逐字节喂**（循环 11 次每次 1 字节） | 前 10 次返回 0，最后一次返回 11 |
+| 粘包（两帧一次喂） | 第一次返回帧 1；`postRead(buf, 0)` 返回帧 2 |
+| 前导垃圾 + 完整帧 | 垃圾被丢弃，帧正确切出 |
+| **假帧头** `AA 55 50 AA 55 05 ...` | 第一个头长度非法 → 丢 1 字节 → 在偏移 3 找到真头 |
+| **长度字节 0x80 的符号陷阱** | 不崩、不越界，判非法后重同步（旧代码在此**当场段错误**） |
+| 边界帧长 = 124（msg 恰好 119） | 返回 124，不越界 |
+| 帧长 125 | 判非法丢弃，**绝不返回超长值** |
+| msg 含 `0x00` / 含假帧头 `AA 55` | 原样透传，不影响切帧 |
+| 空帧 / 空读 | 返回 0，不产生消息，不破坏 `rx_len` |
+| 2000 字节无帧头垃圾 | 不越界，缓冲被限制 |
+| f1dd 回归配置（`-DUART_HEADER='"\xf1\xdd"'`） | 验证宏改配置这条路真的通 |
+
+#### 模式 2 用例
+
+正常帧、半包、`\r` 与 `\n` 分两次喂（验证保留尾部 1 字节）、一次两帧、只有分隔符的空帧、超长无分隔符垃圾被清理。
+
+#### `preWrite` 用例（两种模式）
+
+正常帧逐字节比对、超长返回 -1、`len < 3` 返回 -1、**长度不自洽**（`data[1]=5, data[2]=200, len=10`）返回 -1。
+
+**必写 round-trip 用例**：`preWrite` 的输出喂回 `postRead`，还原出相同 id/msg —— 这一个用例能一次抓住绝大多数配置错误。
+
+---
+
+### 步骤 5 — 跑单元测试（★ 检查点）
+
+```bash
+make app_uart_test          # 默认模式
+make app_uart_test_hdr      # -DUART_FRAME_MODE=1
+make app_uart_test_delim    # -DUART_FRAME_MODE=2
+```
+
+**这一步不碰生产路径就能验证分帧逻辑，通过了再往下走。**
+
+---
+
+### 步骤 6 — 改 `app/app_runner.c` 与 `.h`
+
+`app_runner.c`：
+
+```c
+- #include "app_bt.h"
++ #include "app_uart.h"
+  ...
+  Device *device = app_device_init(DEVICE_FILE);
+- // 初始化蓝牙，内部初始化串口
+- app_bt_init(device);
++ if (device == NULL) { log_error("设备初始化失败: %s", DEVICE_FILE); return -1; }
++ if (app_uart_init(device) != 0) { log_error("串口初始化失败"); return -1; }
+```
+
+顺手修掉既有 bug：`app_device_init` 失败返回 NULL，旧代码直接喂给 `app_bt_init` → 解引用 NULL 段错误。
+
+`app_runner.h`：
+
+```c
+#ifndef DEVICE_FILE
+#define DEVICE_FILE "/dev/ttyS3"   /* 板子：uart3-m0（28 脚 TX / 27 脚 RX）*/
+#endif
+```
+
+`#ifndef` **必须有** —— 否则 `-DDEVICE_FILE` 会被头文件覆盖且**静默失效**。
+
+---
+
+### 步骤 7 — 改 `app/app_device.c` 读线程
+
+**问题**：`read_thread_func`（`app_device.c:101-123`）每次 `read()` 只调用**一次** `post_read`，只切出**一帧**。一次 read 若收到 3 帧，剩下 2 帧留在 `rx_buf` 里，而 `read()` 在 VMIN=1 下会**阻塞到有新数据** —— 残留帧要等下次数据到才处理。问答式设备就是**永久卡住**；持续积压最终撑满 `rx_buf` 触发丢弃。
+
+（旧蓝牙版也有这个问题，只是 mesh 模块持续发帧掩盖了。）
+
+**修法**（`app_device.c:109-120`，把 `if` 块换成 drain 循环）：
+
+```c
+if (len > 0 && device->post_read)
+{
+    log_debug("从设备文件读取数据: %.*s", len, buffer);
+    len = device->post_read(buffer, len);
+    /* 把残留缓冲里已完整的帧一次榨干，否则要等下次 read 才处理 */
+    while (len > 0)
+    {
+        app_buffer_write(device->up_buffer, buffer, len);
+        app_pool_registerTask(send_task_func, device);
+        len = device->post_read(buffer, 0);   /* 0 = 无新字节，只再取一帧 */
+    }
+}
+else if (len > 0)
+{
+    app_buffer_write(device->up_buffer, buffer, len);
+    app_pool_registerTask(send_task_func, device);
+}
+```
+
+契约向后兼容：`post_read(buf, 0)` 对旧 `app_bt_postRead` 是空操作 + 再解析一次，行为不变。
+
+---
+
+### 步骤 8 — 改 `Test/app_device_test.c`
+
+```c
+- #include "app_bt.h"
++ #include "app_uart.h"
+- Device *device = app_device_init("/home/gxay/桌面/gateway/test_dev_file");
+- app_bt_init(device);
++ Device *device = app_device_init(DEVICE_FILE);   // 改成 DEVICE_FILE，别硬编码绝对路径
++ if (device) app_uart_init(device);
+```
+
+---
+
+### 步骤 9 — `app/app_bt.c` / `.h` 停用
+
+**保留文件，从构建中移除**（步骤 3 已经把它移出 OBJS），两个文件顶部加：
+
+```c
+/* ⚠️ 已停用（蓝牙模块已由 app/app_uart.c 取代）。
+   保留作为 post_read/pre_write 契约与「累积缓冲 + 半包返回 0」的参考实现。 */
+```
+
+理由：`docs/note.md`、`README.md`、`docs/ARCHITECTURE.md` 有大量**按行号**引用 `app_bt.c` 的内容，删掉会让文档全部失效；且它是钩子契约的活样例，横向对照排错很省事。不被编译就没有风险。
+
+---
+
+### 步骤 10 — 编译（★ 检查点）
+
+```bash
+make gateway          # 本机 x86，板子用
+make gateway-pc       # PC 自测版，DEVICE_FILE 被覆盖成 /tmp/ttyGW
+file gateway          # 确认产物架构
+```
+
+---
+
+### 步骤 11 — socat 虚拟串口端到端（★ 检查点）
+
+```bash
+# 终端 1：造一对虚拟串口
+socat -d -d pty,raw,echo=0,link=/tmp/ttyGW pty,raw,echo=0,link=/tmp/ttyDEV
+
+# 终端 2：PC 版网关
+make gateway-pc && ./gateway app
+
+# 终端 3：模拟下游设备（pyserial，能精确控制半包时序）
+python3 -c "
+import serial, time
+s = serial.Serial('/tmp/ttyDEV', 115200, timeout=2)
+s.write(bytes([0xAA,0x55,0x08,0x01,0x02,0x61,0x62,0x63,0x64,0x65,0x66]))
+time.sleep(0.3)
+print('DOWN:', s.read(64).hex())
+"
+
+# 终端 4：云端
+mosquitto_sub -h 192.168.159.1 -t gateway_to_remote -v
+mosquitto_pub -h 192.168.159.1 -t remote_to_gateway \
+  -m '{"conn_type":1,"id":"0102","msg":"414243"}'
+```
+
+⚠️ `socat` **必须 `raw,echo=0`**，否则 PTY 行规程的 `ONLCR/ICRNL` 会把 `\n` 改写成 `\r\n`，分隔符直接匹配不上。
+
+---
+
+### 步骤 12 — 交叉编译上板
+
+```bash
+# 1) /boot/orangepiEnv.txt 加 overlays=uart3-m0，重启，确认节点
+ls -l /dev/ttyS3
+
+# 2) 交叉编译 + 传输
+make cross-compile
+scp gateway-aarch64 orangepi@<板子IP>:/home/orangepi/gateway
+
+# 3) 先做 TX/RX 短接回环自测 —— 没有第二台设备也能验证整条链路
+./gateway app                 # 前台跑看日志，同时 mosquitto_sub 观察
+
+# 4) 接真设备：TX/RX 交叉、必须共地、电平 3.3V
+```
+
+⚠️ `uart3_m0` 与 `i2c3_m0` **引脚复用，二选一**；`uart2_m0` 是调试串口别抢。
+
+---
+
+### 六个坑
+
+| # | 坑 | 说明 |
+|---|---|---|
+| 1 | **PTY 掩盖问题** | socat 上波特率无意义、分包时序被平滑，「层 b 全绿」≠ 板上能跑 |
+| 2 | **`UART_LEN_ADJUST` 配错** | 现场最常见的失败模式。症状是「rx 缓冲一直涨」「收到的 msg 少几个字节」。对策：拿真实抓包字节写进单元测试做回归 |
+| 3 | **分隔符模式用在二进制协议上** | 数据里出现 `0x0A` 就切错帧。二进制协议请用模式 1 |
+| 4 | **`conn_type` 变更破坏云端兼容** | 默认保持 `1`。若改成 `2` 表示串口，云端解析必须同步改 |
+| 5 | **机械性遗漏** | `app_runner.c` 的 include、makefile 的**三处**引用、`Test/app_device_test.c` |
+| 6 | **`-D` 被头文件覆盖** | `DEVICE_FILE` 不用 `#ifndef` 包住的话，`-DDEVICE_FILE` 静默失效 |
+
+### 本次修 / 不修的既有 bug
+
+**修**：
+- 步骤 7 的 drain 循环（粘包卡帧）
+- 步骤 6 的 NULL 检查
+- `app_uart.c` 里显式夹长度，杜绝旧 `app_bt.c` 在长度字节 ≥ 0x80 时的**段错误**
+
+**不修（超出本次范围，但值得知道）**：
+- `app_buffer_read` 遇到超长消息会**永久毒住管道**（该消息不被消费，以后每次读都失败）
+- `app_buffer_write` 失败被调用方忽略（`app_device.c:117`），缓冲区满时静默丢包
+- `app_pool` 的 `mq_open` 没带 `O_NONBLOCK`，队列满(10)时 `mq_send` 会阻塞读线程

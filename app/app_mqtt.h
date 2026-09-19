@@ -1,12 +1,12 @@
 #ifndef __APP_MQTT_H
 #define __APP_MQTT_H
 
-#define ADDRESS "tcp://192.168.159.1:1883"
-#define CLIENTID "b253ba38-daf6-4b37-984f-5d8fdc6a1cfb"
-#define TOPIC_PULL "remote_to_gateway" // 订阅的主题
-#define TOPIC_PUSH "gateway_to_remote" // 发送消息的主题
-#define QOS 1                          // 至少一次
-#define TIMEOUT 10000L                 // 超时时间
+#define ADDRESS "tcp://192.168.159.1:1883"              //  定义MQTT服务器的地址和端口号
+#define CLIENTID "b253ba38-daf6-4b37-984f-5d8fdc6a1cfb" //  定义客户端的唯一标识符
+#define TOPIC_PULL "remote_to_gateway"                  // 订阅的主题
+#define TOPIC_PUSH "gateway_to_remote"                  // 发送消息的主题
+#define QOS 1                                           // 至少一次
+#define TIMEOUT 10000L                                  // 超时时间
 
 /**
  *@brief  MQTT初始化
