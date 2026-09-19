@@ -15,7 +15,9 @@ int app_runner_run()
     signal(SIGTERM, runner_exit); // kill
     signal(SIGINT, runner_exit);
     // ctrl+c
-    // 初始化设备, 内部初始化线程池和 mqtt
+    // 初始化设备, 初始化线程池和 mqtt
+    app_mqtt_init();
+    app_pool_init(5);
     Device *device = app_device_init(DEVICE_FILE);
     // 初始化蓝牙，内部初始化串口
     app_bt_init(device);

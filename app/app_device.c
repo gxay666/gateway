@@ -31,14 +31,14 @@ Device *app_device_init(char *filename)
     // 初始化设备的属性
     device->filename = filename;
     device->fd = open(filename, O_RDWR);
-    /*
+
     if (device->fd == -1)
     {
         log_error("打开设备文件失败: %s", filename);
         free(device);
         return NULL;
     }
-    */
+
     device->up_buffer = app_buffer_init(1024);
     device->down_buffer = app_buffer_init(1024);
     device->is_running = 0;

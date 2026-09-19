@@ -16,10 +16,15 @@ app_runner:= app/app_runner.c app/app_runner.h
 daemon_sub_process:= daemon/daemon_sub_process.c daemon/daemon_sub_process.h
 daemon_runner:= daemon/daemon_runner.c daemon/daemon_runner.h
 IPATHS := -IThirdparty -Iapp -IOTA -Idaemon
-LLIBS := -lpaho-mqtt3c -lcurl -lcrypto
+# -lpthread / -lrt：老 glibc（<2.34，如 Debian 11、Ubuntu 20.04）里 pthread 和
+# 消息队列是独立的库，不显式链接会报 undefined reference to pthread_create / mq_open。
+# 新 glibc 已合并进 libc，加上也无害。
+LLIBS := -lpaho-mqtt3c -lcurl -lcrypto -lpthread -lrt
 OBJS := $(app_common) $(log) $(json) $(app_message) $(app_mqtt) $(app_buffer) \
 $(app_pool) $(app_device) $(app_bt) $(app_serial) $(app_runner) \
 $(ota_http) $(ota_version) $(daemon_sub_process) $(daemon_runner)
+
+SRCS := main.c $(OBJS)
 
 CFLAGS := -g -O0 -Wall
 
@@ -73,6 +78,35 @@ gateway_test: Test/gateway_test.c $(OBJS)
 	-$(CC) $^ -o $@ $(IPATHS) $(LLIBS)
 	./$@ daemon
 	-rm $@
+
+# ══════════════════════════════════════════════════════════════
+#  部署用构建目标
+# ══════════════════════════════════════════════════════════════
+
+# ── 本机编译（x86-64，PC 上自测用）─────────────────────────────
+gateway: $(SRCS)
+	$(CC) $(CFLAGS) $^ -o $@ $(IPATHS) $(LLIBS)
+
+# ── 交叉编译（香橙派 3B / aarch64）─────────────────────────────
+# 依赖：sudo apt install gcc-aarch64-linux-gnu
+#      sysroot-aarch64/（从板子上 rsync 下来的 /lib /usr/include /usr/lib）
+CROSS_CC    := aarch64-linux-gnu-gcc
+CROSS_ROOT  := $(CURDIR)/sysroot-aarch64
+CROSS_FLAGS := --sysroot=$(CROSS_ROOT) -g -O0 -Wall
+CROSS_LD    := -Wl,-rpath-link=$(CROSS_ROOT)/usr/lib/aarch64-linux-gnu \
+               -Wl,-rpath-link=$(CROSS_ROOT)/lib/aarch64-linux-gnu
+
+cross-compile: $(SRCS)
+	@test -d $(CROSS_ROOT) || { \
+	  echo "✗ 找不到 sysroot: $(CROSS_ROOT)"; \
+	  echo "  先在板子上装好依赖，再从 PC 执行 rsync 拉取（见 docs/note.md）"; \
+	  exit 1; }
+	$(CROSS_CC) $(CROSS_FLAGS) $^ -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
+	@file gateway-aarch64
+
+.PHONY: cross-compile clean-gateway
+clean-gateway:
+	rm -f gateway gateway-aarch64
 	
 # gcc -I 选项用于指定包含文件（header files）的搜索路径
 # $^: 所有依赖
