@@ -53,6 +53,7 @@ int app_message_jsonToChars(char *json, char *chars_buff, int buff_len)
     if (json_obj == NULL)
     {
         log_error("json 解析失败");
+        return -1;
     }
     // 提取 json 中的字段
     cJSON *conn_type_json = cJSON_GetObjectItem(json_obj, "conn_type");

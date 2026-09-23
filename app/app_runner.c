@@ -1,7 +1,10 @@
 #include "app_device.h"
 #include "unistd.h"
 #include "stdlib.h"
-#include "app_bt.h"
+#include "app_uart.h"
+#include "app_pool.h"
+#include "app_mqtt.h"
+#include "log/log.h"
 #include "signal.h"
 #include "app_runner.h"
 static int is_running = 1;
@@ -19,8 +22,17 @@ int app_runner_run()
     app_mqtt_init();
     app_pool_init(5);
     Device *device = app_device_init(DEVICE_FILE);
-    // 初始化蓝牙，内部初始化串口
-    app_bt_init(device);
+    if (device == NULL)
+    {
+        log_error("设备初始化失败: %s", DEVICE_FILE);
+        return -1;
+    }
+    // 初始化串口：配 termios + 装配 post_read / pre_write 钩子
+    if (app_uart_init(device) != 0)
+    {
+        log_error("串口初始化失败: %s", DEVICE_FILE);
+        return -1;
+    }
     // 启动设备
     app_device_start();
     // 只要运行标识为真，一直运行着

@@ -7,7 +7,7 @@ app_mqtt := app/app_mqtt.c app/app_mqtt.h
 app_pool:=app/app_pool.h app/app_pool.c
 app_buffer := app/app_buffer.h app/app_buffer.c
 app_device := app/app_device.h app/app_device.c
-app_bt := app/app_bt.h app/app_bt.c
+app_uart := app/app_uart.h app/app_uart.c
 ota_http:= OTA/ota_http.c OTA/ota_http.h
 ota_version:= OTA/ota_version.c OTA/ota_version.h
 
@@ -21,7 +21,7 @@ IPATHS := -IThirdparty -Iapp -IOTA -Idaemon
 # 新 glibc 已合并进 libc，加上也无害。
 LLIBS := -lpaho-mqtt3c -lcurl -lcrypto -lpthread -lrt
 OBJS := $(app_common) $(log) $(json) $(app_message) $(app_mqtt) $(app_buffer) \
-$(app_pool) $(app_device) $(app_bt) $(app_serial) $(app_runner) \
+$(app_pool) $(app_device) $(app_uart) $(app_serial) $(app_runner) \
 $(ota_http) $(ota_version) $(daemon_sub_process) $(daemon_runner)
 
 SRCS := main.c $(OBJS)
@@ -62,10 +62,18 @@ app_buffer_test: Test/app_buffer_test.c $(app_buffer) $(log)
 	-$(CC) $^ -o $@ -IThirdparty -Iapp
 	-./$@
 	-rm $@
-app_device_test: Test/app_device_test.c $(app_device) $(log) $(app_buffer) $(app_pool) $(app_message) $(json) $(app_common) $(app_mqtt) $(app_bt)
+app_device_test: Test/app_device_test.c $(app_device) $(log) $(app_buffer) $(app_pool) $(app_message) $(json) $(app_common) $(app_mqtt) $(app_uart) $(app_serial)
 	-$(CC) $^ -o $@ -IThirdparty -Iapp -lpaho-mqtt3c
 	-./$@
-	-rm $@	
+	-rm $@
+
+# 分帧单元测试：不接硬件就能验证半包 / 粘包 / 重同步 / 边界
+# 注：这里刻意不加 - 前缀（其他测试目标都加了）——用例失败时让 make 直接报错，
+#     否则 "FAIL 1" 很容易被忽略过去
+app_uart_test: Test/app_uart_test.c $(app_uart) $(app_serial) $(log)
+	$(CC) $(CFLAGS) $^ -o $@ -IThirdparty -Iapp
+	./$@
+	-rm $@
 ota_http_test: Test/ota_http_test.c $(ota_http) $(log)
 	-$(CC) $^ -o $@ -Iapp -IOTA -IThirdparty -lcurl
 	-./$@
@@ -104,7 +112,7 @@ cross-compile: $(SRCS)
 	$(CROSS_CC) $(CROSS_FLAGS) $^ -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
 	@file gateway-aarch64
 
-.PHONY: cross-compile clean-gateway
+.PHONY: cross-compile clean-gateway app_uart_test app_device_test
 clean-gateway:
 	rm -f gateway gateway-aarch64
 	

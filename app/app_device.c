@@ -95,6 +95,11 @@ static void *send_task_func(void *arg)
  * 循环从设备文件读取数据，经可选的读后处理后写入上行缓冲区，
  * 并注册线程池任务将数据发布到 MQTT，直到 is_running 被清零。
  *
+ * ⚠️ post_read 一次调用最多只切出一帧（分帧器自己有半包缓冲），
+ *    所以拿到一帧后要用 post_read(buffer, 0) 把残留缓冲里的帧一次榨干 ——
+ *    否则剩下的帧要等下一次 read() 才处理，而 VMIN=1 的 read() 会一直阻塞，
+ *    问答式设备就会永久卡住。
+ *
  * @param arg 线程参数（此处未使用）。
  * @return void* 恒返回 NULL。
  */
@@ -110,10 +115,20 @@ static void *read_thread_func(void *arg)
         {
             log_debug("从设备文件读取数据: %.*s", len, buffer);
             len = device->post_read(buffer, len);
+            // 把残留缓冲里已经完整的帧一次榨干
+            while (len > 0)
+            {
+                // 将读取的数据写入到上行缓冲区
+                app_buffer_write(device->up_buffer, buffer, len);
+                // 将发送消息的操作交给线程池处理
+                app_pool_registerTask(send_task_func, device);
+                // 0 = 没有新字节，只是从残留缓冲里再取一帧
+                len = device->post_read(buffer, 0);
+            }
         }
-        if (len > 0)
+        else if (len > 0)
         {
-            // 将读取的数据写入到上行缓冲区
+            // 没装配钩子：原样转发
             app_buffer_write(device->up_buffer, buffer, len);
             // 将发送消息的操作交给线程池处理
             app_pool_registerTask(send_task_func, device);
@@ -240,6 +255,7 @@ void app_device_destroy()
     close(device->fd);
     // 取消读线程
     pthread_cancel(device->read_thread);
+    pthread_join(device->read_thread, NULL);
     // 释放设备内存
     free(device);
 }

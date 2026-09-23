@@ -21,6 +21,7 @@ static void *thread_func(void *arg)
         mq_receive(mq, (char *)&task, sizeof(Task), NULL);
         task.func(task.arg);
     }
+    return NULL; // 死循环，走不到这里；写上是为了消 -Wreturn-type
 }
 int app_pool_init(int size)
 {
