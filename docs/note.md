@@ -5913,7 +5913,7 @@ OTA 的成本几乎为零。
 | 断点续传 | 无 | 有（几百 MB 固件不能重来） |
 | 灰度发布 | 无 | 先升 1%，观察没问题再全量 |
 | 带宽优化 | 全量下载 | **差分升级**（只传差异，省 90% 流量） |
-| 失败熔断 | 无 | 升级失败几次就停止重试，避免无限重启 |
+| 失败熔断 | 无 | 升级失败几次就停止重试（**详见第八节 —— 这是防止变砖的底线**） |
 
 **两个最关键的**：
 
@@ -5927,7 +5927,179 @@ OTA 的成本几乎为零。
 
 ---
 
-### 七、systemd 入门
+### 七、⚠️ 澄清：什么情况下才会"无限重启循环"
+
+先纠正一个容易搞混的点：
+
+| | |
+|---|---|
+| **错误理解** | fileinfo 的版本高于板子 → 无限重启循环 |
+| **正确理解** | fileinfo 高于板子 → 触发**一次**升级；<br>只有升级**没能真正生效**时，才会循环 |
+
+#### 正常闭环（替换成功）
+
+```
+板子 3.1.0，fileinfo 3.1.1
+   → 下载 3.1.1
+   → 重启
+   → 替换成功 → 板子变成 3.1.1
+   → 下次检查：fileinfo 3.1.1 == 板子 3.1.1 → "已是最新" → 睡 24 小时 ✓ 停止
+```
+
+**"fileinfo 比板子新"本身是设计要的触发条件，不是 bug。**
+
+#### 故障闭环（替换失败）
+
+```
+板子 3.1.0，fileinfo 3.1.1
+   → 下载 3.1.1
+   → 重启
+   → 替换失败（比如文件没落盘）→ 板子【还是 3.1.0】
+   → 下次检查：3.1.1 > 3.1.0 → 又下载 → 又重启 → 循环 ✗
+```
+
+**循环的本质是"重试"** —— 系统发现升级没生效，于是再试一次。
+问题在于它**没有次数上限**。
+
+#### 实测证据
+
+| 时间 | 板子版本 | 运行中的二进制带 `sync` 吗 | 结果 |
+|---|---|---|---|
+| 04:44 | 3.1.0 | ✗ | 下载 3.1.1 → 重启 → **替换失败** → 循环 |
+| 09:47 | 3.1.1 | ✓ | 下载 3.1.2 → 重启 → **替换成功** → **循环立刻停止** |
+
+**替换一旦生效，循环马上就没了** —— 这也正是"闭环成立"的证明。
+
+#### 为什么这个循环特别可怕
+
+因为它**不给你排查的机会**：
+
+```
+开机 → 几秒内开始下载 → 下载完立刻重启
+   ↑                              │
+   └──────────────────────────────┘
+
+你想 SSH 进去看看 → 刚登上就断线 → 周而复始
+```
+
+设备事实上已经变砖了，而且**你连日志都来不及看**。
+
+### 八、失败熔断：防止变砖的底线
+
+**这不是"锦上添花"，是底线。** 能让替换失败的原因不止 `sync` 一个：
+
+| 原因 | 场景 |
+|---|---|
+| 数据没落盘 | 就是我们踩的那个（`reboot(2)` 不同步文件系统） |
+| 磁盘满 | 日志把分区写满了，`mv` 失败 |
+| 权限被改坏 | `/usr/bin/gateway` 的属主/权限不对 |
+| 新固件本身是坏的 | 下载校验都对，但程序起不来 |
+| 启动脚本被误改 | `OTA_PATH` 写错 |
+
+**任何一个都会导致无限循环。**
+
+#### 设计思路
+
+核心是：**把"升级有没有成功"的判断，从内存移到"重启后的现实"**。
+
+```
+① 下载校验通过后，把【目标版本】写进文件 /root/gateway.ota_target
+② reboot
+③ 开机后，程序读这个文件：
+     当前版本 >= 目标版本  →  升级成功 → 删掉 ota_target，失败计数清零
+     当前版本 <  目标版本  →  升级没生效 → 失败计数 +1
+④ 失败计数 >= 3  →  停止自动检查，正常启动，等人工介入
+```
+
+**为什么必须落盘**：重启之后内存里的计数器就没了 —— 而重启正是这个流程的一部分。
+
+#### 代码骨架
+
+```c
+#define OTA_STATE_FILE  "/root/gateway.ota_state"   /* 连续失败次数 */
+#define OTA_TARGET_FILE "/root/gateway.ota_target"  /* 本次要升到哪个版本 */
+#define OTA_MAX_FAIL    3
+
+static int ota_get_fail_count(void)
+{
+    FILE *f = fopen(OTA_STATE_FILE, "r");
+    int n = 0;
+    if (f != NULL) { fscanf(f, "%d", &n); fclose(f); }
+    return n;
+}
+
+static void ota_set_fail_count(int n)
+{
+    FILE *f = fopen(OTA_STATE_FILE, "w");
+    if (f != NULL) { fprintf(f, "%d\n", n); fclose(f); }
+    sync();     /* ⚠️ 写完就得 sync —— 紧接着可能就 reboot 了 */
+}
+
+/* ── 加在 ota_version_checkUpdate() 开头 ── */
+if (ota_get_fail_count() >= OTA_MAX_FAIL)
+{
+    log_error("已连续 %d 次升级失败，停止自动升级，等待人工介入", OTA_MAX_FAIL);
+    return -1;              /* 不再下载、不再重启，设备保持可用 */
+}
+
+/* ── 加在下载校验通过、准备 reboot 之前 ── */
+FILE *tf = fopen(OTA_TARGET_FILE, "w");
+if (tf != NULL)
+{
+    fprintf(tf, "%d\n", VERSION_MAJOR * 10000 + VERSION_MINOR * 100 + version_patch);
+    fclose(tf);
+}
+ota_set_fail_count(ota_get_fail_count() + 1);   /* 先记上"这次还没成功" */
+sync();
+reboot(RB_AUTOBOOT);
+```
+
+**开机后的判定**（放在 `main()` 或 `app_runner_run()` 开头）：
+
+```c
+/* 读 ota_target 和当前版本比 —— 判断上次升级到底成没成 */
+static void ota_check_last_result(void)
+{
+    FILE *tf = fopen(OTA_TARGET_FILE, "r");
+    int target = 0;
+    if (tf == NULL) return;                 /* 没有待验证的升级 */
+    fscanf(tf, "%d", &target);
+    fclose(tf);
+
+    int self = VERSION_MAJOR * 10000 + VERSION_MINOR * 100 + VERSION_PATCH;
+    if (self >= target)
+    {
+        log_debug("上次升级成功（%d → %d），失败计数清零", target, self);
+        ota_set_fail_count(0);
+    }
+    else
+    {
+        log_error("上次升级【没有生效】（期望 %d，实际 %d）", target, self);
+        /* 失败计数已经在升级前 +1 了，这里不用再加 */
+    }
+    unlink(OTA_TARGET_FILE);                /* 删掉，下次升级会重新写 */
+}
+```
+
+#### 熔断触发后的表现（这才是你要的效果）
+
+```
+开机 → app 正常启动，串口 / MQTT 照常工作 ✓
+     → update 子进程：读到 fail_count = 3
+     → 拒绝检查更新 → 睡 24 小时
+     → 【设备可用，只是不再尝试升级】
+```
+
+而你能 SSH 进去看全部经过：
+
+```bash
+cat /root/gateway.ota_state          # 连续失败次数
+sudo tail -50 /root/gateway.log      # 每次失败的记录
+```
+
+**A/B 双分区是"自动回退"，失败熔断是"人工兜底"** —— 两个都做才完整。
+
+### 九、systemd 入门
 
 #### 一句话
 
