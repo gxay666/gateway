@@ -5403,3 +5403,376 @@ app_runner_run()
 2. **`rx_find_header` 只有唯一一个调用者**（`rx_sync_header`），职责单一到极致。
 3. **`preWrite` 一个辅助函数都不需要**：它不涉及跨调用状态（没有半包概念），
    纯粹是一次就地变换，所以自包含。
+
+---
+
+## OTA + daemon + 开机自启：从零到闭环（2026-09-25）
+
+> 这一天踩了 7 个坑，其中「`reboot(2)` 不同步文件系统」藏得最深 ——
+> 每一步日志都显示成功，数据却根本没落盘。完整记录如下。
+
+### 一、三块拼图怎么配合
+
+| 模块 | 文件 | 职责 |
+|---|---|---|
+| **OTA** | `OTA/ota_version.c` `OTA/ota_http.c` | 查版本、下载新固件、SHA1 校验 |
+| **daemon** | `daemon/daemon_runner.c` `daemon_sub_process.c` | 保活：子进程崩了自动拉起，崩太多就重启整机 |
+| **开机自启** | `Init/S99gateway` | 开机替换固件（OTA 的"提交"）+ 启动 daemon |
+
+**闭环**：
+
+```
+gateway ota
+   ├─ 取 fileinfo.json  → 比较版本号
+   ├─ 下载新固件        → /root/gateway.update
+   ├─ SHA1 校验         → 本地 == 远程
+   ├─ sync()            ★ 关键：数据落盘
+   └─ reboot()
+          ↓
+   开机 /etc/init.d/S99gateway start
+      ├─ /usr/bin/gateway      → /root/gateway.old     （备份旧的）
+      ├─ /root/gateway.update  → /usr/bin/gateway      （装新的）
+      └─ chmod +x
+          ↓
+   systemd 拉起 gateway.service → 新版本在跑 ✓
+```
+
+**为什么"下载"和"替换"必须分开**：程序**无法替换正在运行的自己** ——
+`cp` 到正在执行的二进制会报 `Text file busy`（`ETXTBSY`）。
+所以只能下载到临时位置，重启后由启动脚本换。
+
+### 二、完整部署步骤（可复用 checklist）
+
+#### 阶段 0 · 统一路径（PC 侧改代码）
+
+四个路径必须互相对齐，**错一个 OTA 就静默失败**：
+
+| 用途 | 位置 | 值 |
+|---|---|---|
+| OTA 版本信息 | `OTA/ota_http.h` `OTA_URL_FILEINFO` | `http://<主机IP>:8000/fileinfo.json` |
+| OTA 下载 | `OTA/ota_http.h` `OTA_URL_DOWNLOAD` | `http://<主机IP>:8000/download/gateway` |
+| **下载到哪** | `OTA/ota_http.h` `OTA_LOCAL_FILE_PATH` | `/root/gateway.update` |
+| **脚本从哪取** | `Init/S99gateway` `OTA_PATH` | `/root/gateway.update` ← 必须相同 |
+| **从哪启动** | `daemon/daemon_sub_process.h` `EXE_NAME` | `/usr/bin/gateway` |
+| **脚本装到哪** | `Init/S99gateway` `EXE_PATH` | `/usr/bin/gateway` ← 必须相同 |
+| pid 文件 | `daemon/daemon_runner.h` `PID_FILE` | `/var/run/gateway.pid` |
+| 日志 | `daemon/daemon_runner.h` `LOG_FILE` | `/root/gateway.log` |
+
+⚠️ **日志别放 `/var/log`**：香橙派上它是 **zram（内存盘）**，只有 47MB。
+而网关每帧打 10 行 DEBUG 日志（一帧/秒 ≈ 65MB/天），一天就能撑满，且掉电就丢。
+
+#### 阶段 1 · 部署基础版到板子
+
+```bash
+# VM
+cd /home/gxay/桌面/gateway
+rsync -av app OTA daemon Thirdparty main.c makefile orangepi@<板子IP>:~/gateway/
+
+# 板子
+cd ~/gateway && make gateway
+sudo cp gateway /usr/bin/gateway && sudo chmod +x /usr/bin/gateway
+/usr/bin/gateway version
+```
+
+#### 阶段 2 · 搭 OTA 服务端
+
+⚠️ **服务端必须跑在 Windows 主机上** —— 板子够不到 VMware NAT 后面的 Linux VM。
+
+```
+D:\OTAserver\
+├── fileinfo.json          {"major":3,"minor":1,"patch":1,"sha1":"40位小写"}
+└── download\
+    └── gateway            ← 新版本二进制
+```
+
+```cmd
+cd /d D:\OTAserver
+python -m http.server 8000
+```
+
+**必做**：防火墙放行（8000 是全新端口，默认一定被拦）
+
+```powershell
+New-NetFirewallRule -DisplayName "OTA HTTP 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Any
+```
+
+**验证**（板子上）：`curl -s http://<主机IP>:8000/fileinfo.json`
+
+#### 阶段 3 · 装 systemd 服务
+
+```bash
+sudo tee /etc/systemd/system/gateway.service >/dev/null <<'EOF'
+[Unit]
+Description=Gateway (MQTT <-> Serial)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/etc/init.d/S99gateway start
+ExecStop=/etc/init.d/S99gateway stop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable gateway
+sudo systemctl start gateway
+```
+
+**为什么用 `Type=oneshot` 而不是 `Type=forking` + `PIDFile=`**：
+`gateway daemon` 内部调了 `daemon()`（会 fork），systemd 直接追踪 pid 会跟丢。
+交给 SysV 脚本 + pid 文件这套成熟机制更稳。
+
+#### 阶段 4 · 触发并验证 OTA
+
+```bash
+sudo /usr/bin/gateway ota          # 会重启板子
+# 重启后：
+sudo /usr/bin/gateway version      # 版本变了 ✓
+sudo ls -l /root/gateway.old       # 旧版本备份 ✓
+sudo ls -l /root/gateway.update    # 不存在（被移走）✓
+```
+
+### 三、七个 bug 详解
+
+#### ⭐ #1 `reboot(2)` 不同步文件系统（最隐蔽）
+
+**症状**：`gateway ota` 的日志**每一步都成功** ——
+
+```
+远程版本信息: 3.1.1
+当前版本不是最新版本, 需要更新
+本地文件 sha1: 0d72e55e0afbf0b0ffffedd424854c15518620d5
+远程文件 sha1: 0d72e55e0afbf0b0ffffedd424854c15518620d5
+下载文件验证成功
+→ 重启
+```
+
+重启后却：版本没变、`/root/gateway.update` 不见了、`/root/gateway.old` 也没生成。
+
+**根因**：`reboot(2)` 是直接调内核的重启命令，内核的 `kernel_restart()` 只做
+通知 / 关设备 / 重启，**不会同步文件系统**。
+
+平时的 `sync` 是谁做的？**systemd 的关机流程**（`systemctl reboot` → sync → 重启）。
+而程序直接调 `reboot(2)`，**把整条关机流程绕过去了**：
+
+```c
+ota_http_download(...);   // fclose → 数据进了 page cache，还没落盘
+get_file_sha(...);        // 重新读 → 从 page cache 读，当然对得上！
+reboot(RB_AUTOBOOT);      // ← 没有 sync，数据随断电消失
+```
+
+**修法**：
+
+```c
+sync();                 // Linux 上 sync() 会等 I/O 真正完成（等价于对每个文件 fsync）
+reboot(RB_AUTOBOOT);
+```
+
+**教训**：
+- **"日志显示成功" ≠ "数据落盘了"**。`fclose` 只保证数据交给了 OS，不保证写进磁盘。
+- 凡是「写完就立刻重启/断电」的场景，都要显式 `sync()`/`fsync()`。
+- 排查时注意区分**进程视角的成功**和**持久化视角的成功**。
+
+#### #2 pid 文件里的 pid 差 1
+
+**症状**：`/etc/init.d/S99gateway stop` 报
+`start-stop-daemon: warning: failed to kill 2564: No such process`，
+杀了之后进程还在。
+
+**根因**：
+
+```
+start-stop-daemon -S -m  →  fork 出 2564，把 2564 写进 pid 文件，exec
+   └─ 2564 执行 /usr/bin/gateway daemon
+        └─ 程序里调用 daemon(0,1)  →  【又 fork 了一次！】
+              ├─ 2564（父）exit(0)
+              └─ 2565（子）继续跑 ← 真正干活的
+```
+
+**修法**：**让进程在 `daemon()` 之后自己写 pid 文件**（此时 pid 已稳定），
+同时去掉 `start-stop-daemon` 的 `-m`：
+
+```c
+daemon(0, 1);
+/* ⚠️ 必须在这之后写 —— daemon() 内部 fork 过，pid 已经变了 */
+FILE *fp = fopen(PID_FILE, "w");
+if (fp) { fprintf(fp, "%d\n", getpid()); fclose(fp); }
+```
+
+**教训**：凡是"程序自己会 fork"的，外部的 pid 记录都会失效 —— 得让它自己报。
+
+#### #3 `stop` 报 OK 但进程还在
+
+**症状**：`stop` 打印 `OK`，紧接着 `pgrep` 却还能看到进程 → 之后 `cp` 报 `Text file busy`。
+
+**根因**：守护进程的巡查循环是 `while (is_running) { 检查子进程; sleep(2); }`，
+SIGTERM 只能让它**下一轮**退出，`start-stop-daemon -K` 默认发完信号就返回、不等。
+
+**修法**：`start-stop-daemon -K -q -p $PID_PATH --retry TERM/5`
+
+#### #4 daemon 每 2 秒跑一次 OTA 检查
+
+**症状**：OTA 服务端被高频请求（一天 4 万多次）。
+
+**根因**：`daemon_sub_process_init("ota")` —— 而 `main.c` 里 `ota` 是**跑一次就退出**的
+（`update` 才是常驻的每日循环）。子进程一退出，daemon 2 秒后就把它重新拉起来。
+
+**修法**：改成 `"update"`。
+
+#### #5 `LOG_FILE` 指向不存在的目录
+
+**症状**：程序跑起来了，但**一条日志都没有**，也没有任何报错。
+
+**根因**：`#define LOG_FILE "/home/root/gateway.log"` —— 板子上没有 `/home/root/` 这一层。
+
+而且失败得极其隐蔽：
+
+```c
+close(STDIN_FILENO); close(STDOUT_FILENO); close(STDERR_FILENO);
+open("/dev/null", O_RDWR);                            // 靠"最小可用 fd"拿到 0
+open(LOG_FILE, O_CREAT | O_WRONLY | O_APPEND, 0644);  // 期望拿到 1
+open(LOG_FILE, O_CREAT | O_WRONLY | O_APPEND, 0644);  // 期望拿到 2
+```
+
+这三行靠"open 返回最小可用 fd"的行为落到 0/1/2，**且全都没检查返回值**。
+文件打不开 → fd 1/2 保持关闭 → 之后所有日志写进黑洞，**一句报错都没有**。
+
+**修法**：改 `/root/gateway.log` + 三个 `open` 都检查返回值，失败就 `_exit`。
+
+#### #6 `update-rc.d` 在 systemd 系统上不生效
+
+**症状**：`sudo update-rc.d S99gateway defaults` 什么也没输出，
+`/etc/rc*.d/` 里也没有软链。
+
+**根因**：香橙派 3B 的 Armbian 跑的是 **systemd**，SysV 的 `rc?.d` 机制不是主力。
+
+**修法**：用 systemd 单元包装 SysV 脚本（见阶段 3）。
+另外脚本名带 `S99` 前缀本身也不符合 `update-rc.d` 的约定（前缀是它自己加的）。
+
+#### #7 daemon 没有"已在运行"检查
+
+**症状**：手滑敲了两次 `gateway daemon`，出现**两套完整进程树**。
+
+**危害**（比想象中严重）：
+
+| | |
+|---|---|
+| **抢串口** | 两个 `app` 都能 `open("/dev/ttyS3")`（tty 允许多次 open），两边的 `read()` 会**瓜分同一批字节**，谁都拼不出完整帧 |
+| **抢 MQTT ClientID** | `CLIENTID` 是写死的，两个进程用同一个 ID 连 broker → **broker 把先连的踢下线**，互相踢 |
+
+**修法**：pid 文件写对之后（#2），`start-stop-daemon -S -p` 的防重复判断才真正生效。
+更彻底的做法是用 `flock`（内核维护，进程一死锁自动释放，不像 pid 文件会留僵尸记录）。
+
+#### 另有一个没修的
+
+`log_set_level(LOG_INFO)` 放在 `daemon_runner_start()` 里**不生效** ——
+daemon 用 `fork()` + `execve()` 拉子进程，而 **`execve` 会完全替换进程映像**，
+log 库的全局变量被重置回默认值。父进程设的级别传不到子进程。
+
+**修法思路**：daemon 给子进程传一个标记，子进程自己设：
+
+```c
+// daemon_sub_process.c
+char *argv[] = {EXE_NAME, sub_process->cmd_param, "quiet", NULL};
+
+// main.c
+if (argc >= 3 && strcmp(argv[2], "quiet") == 0)
+    log_set_level(LOG_INFO);
+```
+
+这样前台 `./gateway app` 仍是 DEBUG（好调试），后台由 daemon 拉起的才是 INFO。
+
+### 四、排查方法论（这一天最有价值的部分）
+
+**1. 分层定位，别瞎试**
+
+"没收到数据" → 先看 `/proc/tty/driver/serial` 的 rx 计数：
+- 计数涨了 → 信号到了，是软件问题
+- 计数不涨 → 信号没到，是接线/配置问题
+
+一刀切开，比逐个换线试快得多。
+
+**2. 设计"分水岭"测试**
+
+OTA 失败的表现是"重启后版本没变"，可能有两处原因：
+- 开机脚本没做替换
+- 文件活不过重启
+
+**手动造一个 `/root/gateway.update`，手动跑一次 `S99gateway start`** ——
+不用重启就能验证脚本。结果脚本正常，问题立刻锁定到"文件存活"上。
+
+**3. 验证"编译进去的常量"，而不是猜**
+
+```bash
+strings /usr/bin/gateway | grep -E "\.update|192\.168"
+```
+直接看**正在运行的二进制**里到底编译进了什么路径 —— 比翻源码快且准。
+
+**4. 验证"分区是否持久"**
+
+```bash
+df -h /root
+findmnt /root
+```
+`/var/log` 是 zram 就是在这一步发现的。**这个检查应该在一开始就做。**
+
+**5. 看清报错的区别**
+
+```
+ls: cannot access '/root/gateway.old': No such file or directory   ← 文件不存在
+ls: cannot access '/root/gateway.old': Permission denied           ← 没加 sudo
+```
+两个结论完全相反，别混。`/root` 目录只有 root 能进，查它下面的东西必须 `sudo`。
+
+**6. 注意"看似成功"的日志**
+
+#1 那个 bug 里，`下载文件验证成功` 是**真的**（文件确实写成功了），
+只是**没落盘**。日志没错，是排查时要多想一层：
+"这个成功，是哪个层面的成功？"
+
+### 五、常用命令速查
+
+```bash
+# 服务管理
+sudo systemctl start|stop|restart|status gateway
+sudo systemctl disable gateway          # 取消开机自启
+
+# 看日志（注意 sudo）
+sudo tail -f /root/gateway.log
+
+# 进程
+pgrep -af gateway
+
+# 手动触发一次 OTA 检查（会重启！）
+sudo /usr/bin/gateway ota
+
+# 版本
+/usr/bin/gateway version
+
+# 当前状态
+systemctl status gateway
+ls -l /root/gateway.old /root/gateway.update      # 要 sudo
+uptime
+```
+
+### 六、这套东西在面试/作品集里怎么讲
+
+**别只说"我实现了 OTA"。** 这一天的价值在这些细节上：
+
+| 可讲的点 | 为什么加分 |
+|---|---|
+| **为什么下载和替换要分离** | 因为程序替换不了正在运行的自己（`ETXTBSY`）—— 这是设计约束，不是随意选择 |
+| **`reboot(2)` 绕过 systemd 导致数据没落盘** | 能讲清"进程视角的成功 vs 持久化视角的成功"，说明你理解 OS 的写回机制 |
+| **`daemon()` 二次 fork 让 pid 文件失效** | 经典的守护进程坑，能讲清楚说明真写过 |
+| **抢串口 / 抢 MQTT ClientID** | 说明你考虑了多实例的边界情况 |
+| **排查时先分层、再设计分水岭测试** | 展示方法论，比"我试了很多次终于好了"强得多 |
+| **每帧 10 行日志 × 内存盘 = 一天撑满** | 有量化意识，不是拍脑袋 |
+
+**一句话版本**：
+> OTA 的难点不在"下载文件"，而在**下载完之后的每一步** ——
+> 数据要落盘、进程要换成新的、服务要拉起来、失败要能回滚。
+> 每一条都能单独出问题，而且日志往往显示"成功"。
