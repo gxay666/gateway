@@ -2,8 +2,11 @@
 #define DAEMON_SUB_PROCESS_H
 #include <sys/types.h>
 #define MAX_FAIL_COUNT 10
-#define EXE_NAME "/usr/bin/gateway" // 正式使用
-// #define EXE_NAME "/home/atguigu/workspace/gateway/gateway_test" // 测试使用
+/*
+ * 被守护的程序路径。⚠️ 必须和 Init/S99gateway 的 EXE_PATH 一致 ——
+ * OTA 替换的就是这个文件。
+ */
+#define EXE_NAME "/usr/bin/gateway"
 
 // 被守护的子进程信息结构体
 typedef struct

@@ -1,9 +1,12 @@
 #define _GNU_SOURCE
 #include "daemon_runner.h"
 #include "daemon_sub_process.h"
+#include "log/log.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdlib.h>
+#include <stdio.h>
 
 static int is_running = 1;
 SubProcess *sub_processes[SUB_PROCESS_COUNT];
@@ -22,6 +25,11 @@ void stop_handler(int signo)
  */
 int daemon_runner_start()
 {
+    // 后台运行时只记 INFO 及以上 —— 每帧数据会打 10 行 DEBUG 日志，
+    // 一帧/秒就是 60MB/天，全量记会把磁盘刷满，真出问题反而淹没在噪音里。
+    // （前台跑 ./gateway app 时不经过这里，仍然是 DEBUG，方便调试）
+    log_set_level(LOG_INFO);
+
     // 程序进程后台化
     // 参数 1 0 把 e 程序主目录改为/    参数 2 0：关闭 输入输出错误 1 不关闭
     daemon(0, 1);
@@ -30,14 +38,40 @@ int daemon_runner_start()
     close(STDIN_FILENO);
     close(STDOUT_FILENO);
     close(STDERR_FILENO);
-    open("/dev/null", O_RDWR);                           // 标准输入 =》 丢弃所有写入的数据
-    open(LOG_FILE, O_CREAT | O_WRONLY | O_APPEND, 0644); // 标准输出
-    open(LOG_FILE, O_CREAT | O_WRONLY | O_APPEND, 0644); // 标准错误输出
+    // ⚠️ 这三个 open 靠"返回最小可用 fd"的行为来落到 0/1/2，所以返回值必须检查：
+    //    一旦日志文件打不开（比如路径不存在），fd 1/2 会一直保持关闭，
+    //    之后所有日志静默丢失，程序看起来还在正常跑 —— 非常难查。
+    if (open("/dev/null", O_RDWR) == -1 ||
+        open(LOG_FILE, O_CREAT | O_WRONLY | O_APPEND, 0644) == -1 ||
+        open(LOG_FILE, O_CREAT | O_WRONLY | O_APPEND, 0644) == -1)
+    {
+        // 此时 stderr 已经关了，写不了日志，只能直接退出
+        _exit(EXIT_FAILURE);
+    }
+
+    /*
+     * ⚠️ 必须在这里写 pid 文件 —— daemon() 内部 fork 过一次，pid 已经变了。
+     *    如果交给 start-stop-daemon 的 -m 去写，它记下的是 fork 前的进程号，
+     *    那个进程早就 exit 了，后果是：
+     *      · stop() 去杀一个不存在的 pid → 杀不掉
+     *      · start() 的防重复判断以为"没在跑" → 又起一个实例
+     */
+    FILE *pid_file = fopen(PID_FILE, "w");
+    if (pid_file != NULL)
+    {
+        fprintf(pid_file, "%d\n", getpid());
+        fclose(pid_file);
+    }
+    else
+    {
+        log_error("写 pid 文件失败: %s", PID_FILE);
+    }
+
     // 注册终止信号处理函数
     signal(SIGTERM, stop_handler);
     // 初始化子进程
     sub_processes[0] = daemon_sub_process_init("app");
-    sub_processes[1] = daemon_sub_process_init("ota");
+    sub_processes[1] = daemon_sub_process_init("update");
     // 每隔 2 秒检查并启动子进程
     while (is_running)
     {

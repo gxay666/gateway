@@ -122,7 +122,19 @@ int ota_version_checkUpdate()
         unlink(OTA_LOCAL_FILE_PATH);
         return -1;
     }
-    // 重启系统
+    /*
+     * ⚠️ 必须先 sync 再 reboot，顺序不能反、也不能省。
+     *
+     * reboot(2) 是直接调内核的重启命令，内核的 kernel_restart() 只做
+     * 通知/关设备/重启，【不会】同步文件系统。平时的 sync 是 systemd 的
+     * 关机流程做的（systemctl reboot → sync → 重启），而这里直接调系统调用，
+     * 把整条关机流程绕过去了。
+     *
+     * 后果：刚下载的新版本还躺在 page cache 里没落盘，重启后就没了 ——
+     * 症状正是「下载成功、SHA1 校验通过、重启后版本却没变」，
+     * /root/gateway.update 也消失，开机脚本自然找不到它。
+     */
+    sync();
     reboot(RB_AUTOBOOT);
     return 0;
 }

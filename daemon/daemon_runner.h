@@ -1,7 +1,19 @@
 #if !defined(_DAEMON_RUNNER)
 #define _DAEMON_RUNNER
-#define LOG_FILE "/home/root/gateway.log" // 正式使用
-// #define LOG_FILE "/home/zxf/gateway.log" // 测试时使用
+/*
+ * 守护进程的日志文件。
+ * ⚠️ 不要放 /var/log —— 香橙派上它是 zram（内存盘），只有 47MB，
+ *    而网关每帧要打 10 行 DEBUG 日志，一帧/秒的话一天就能撑满，
+ *    而且掉电就丢。/root 在 SD 卡上，和 OTA 的 .update/.old 也放一起。
+ */
+#define LOG_FILE "/root/gateway.log"
+
+/*
+ * pid 文件路径。⚠️ 必须和 Init/S99gateway 的 PID_PATH 一致。
+ * 由守护进程自己在 daemon() 之后写入（见 daemon_runner.c），
+ * 不是 start-stop-daemon 写的 —— 后者记下的 pid 在 daemon() fork 之后就失效了。
+ */
+#define PID_FILE "/var/run/gateway.pid"
 #define SUB_PROCESS_COUNT 2
 /**
  * 守护进程的主程序

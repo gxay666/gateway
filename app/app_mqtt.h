@@ -1,7 +1,16 @@
 #ifndef __APP_MQTT_H
 #define __APP_MQTT_H
 
-#define ADDRESS "tcp://192.168.159.1:1883"              //  定义MQTT服务器的地址和端口号
+/*
+ * MQTT 服务器地址和端口。
+ * 当前：mosquitto 跑在 Windows 主机上，主机和板子都连手机热点（192.168.63.x），
+ *       所以填的是主机在热点网段上的地址 —— 热点 IP 由 DHCP 分配，会变。
+ * ⚠️ 用 #ifndef 包住，这样 make 时可以 -DADDRESS='"tcp://x.x.x.x:1883"' 覆盖，
+ *    换网络环境不用改源码。
+ */
+#ifndef ADDRESS
+#define ADDRESS "tcp://192.168.63.181:1883"
+#endif
 #define CLIENTID "b253ba38-daf6-4b37-984f-5d8fdc6a1cfb" //  定义客户端的唯一标识符
 #define TOPIC_PULL "remote_to_gateway"                  // 订阅的主题
 #define TOPIC_PUSH "gateway_to_remote"                  // 发送消息的主题

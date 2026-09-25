@@ -15,13 +15,20 @@ mv -f $OTA_PATH $EXE_PATH
 chmod +x $EXE_PATH
 fi
 #2 启动程序
+# ⚠️ 这里不能用 -m：start-stop-daemon 记下的是 fork 前的 pid，
+#    而 gateway 内部的 daemon() 会再 fork 一次，那个 pid 立刻就失效了。
+#    pid 文件由 gateway 自己在 daemon() 之后写（见 daemon_runner.c）。
+#    不加 -m 时，-p 只用来做防重复判断：文件存在且 pid 还活着 → 拒绝重复启动。
 start-stop-daemon -S -q -p $PID_PATH \
 --exec $EXE_PATH -- daemon
 [ $? = 0 ] && echo "OK" || echo "FAIL"
 }
 stop() {
-printf "Stopping dropbear sshd: "
-start-stop-daemon -K -q -p $PID_PATH
+printf "Stopping gateway: "
+# ⚠️ --retry 不能省：守护进程收到 SIGTERM 后，要等当前那轮巡查循环走完
+#    （内部有 sleep(2)）才会退出。不加 --retry 的话信号刚发出去就返回，
+#    脚本报 OK 但进程其实还活着 —— 紧接着 cp 新版本就会 Text file busy。
+start-stop-daemon -K -q -p $PID_PATH --retry TERM/5
 [ $? = 0 ] && echo "OK" || echo "FAIL"
 }
 restart() {
