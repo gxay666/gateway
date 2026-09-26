@@ -6,7 +6,12 @@
 
 /output/
 /sysroot/
+/sysroot-aarch64/
 /toolchain/
+
+# 仅本地保留，不纳入本仓库（开发笔记与练习性测试代码）
+/docs/
+/Test/
 
 # 测试编译/运行产物
 /app_device_test
