@@ -16,8 +16,7 @@ int app_runner_run()
 {
     // 注册终止信号 //ctrl+c kill
     signal(SIGTERM, runner_exit); // kill
-    signal(SIGINT, runner_exit);
-    // ctrl+c
+    signal(SIGINT, runner_exit);  // ctrl+c
     // 初始化设备, 初始化线程池和 mqtt
     app_mqtt_init();
     app_pool_init(5);

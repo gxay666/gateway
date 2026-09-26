@@ -123,7 +123,7 @@ int ota_version_checkUpdate()
         return -1;
     }
     /*
-     * ⚠️ 必须先 sync 再 reboot，顺序不能反、也不能省。
+     * 必须先 sync 再 reboot，顺序不能反、也不能省。
      *
      * reboot(2) 是直接调内核的重启命令，内核的 kernel_restart() 只做
      * 通知/关设备/重启，【不会】同步文件系统。平时的 sync 是 systemd 的
