@@ -88,6 +88,18 @@ app_uart_test: Test/app_uart_test.c $(app_uart) $(app_serial) $(log)
 	./$@
 	-rm $@
 
+# 设备层线程级测试：PTY 假从站，验证 poll 超时 / 空闲钩子 / 总线互斥 / 限流 /
+# 读错误退避 —— 不接 485 硬件就能跑。同样刻意不加 - 前缀。
+# 链接里**故意不含** app_mqtt.c 和 -lpaho-mqtt3c：测试自己提供这两个桩。
+# -lpthread -lrt 对老 glibc（<2.34）是必须的：pthread 和 POSIX 消息队列
+# 那时还是独立的库，不显式链接会 undefined reference（见 LLIBS 的注释）
+app_device_pty_test: Test/app_device_pty_test.c $(app_device) $(app_serial) \
+                     $(app_uart) $(app_buffer) $(app_pool) $(app_message) \
+                     $(app_common) $(log) $(json)
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -Iapp -lpthread -lrt
+	./$@
+	-rm $@
+
 # ══════════════════════════════════════════════════════════════
 #  部署用构建目标
 # ══════════════════════════════════════════════════════════════
@@ -121,7 +133,7 @@ cross-compile: $(SRCS)
 .PHONY: cross-compile clean-gateway \
         log_test cjson_test app_common_test app_message_test mqtt_test \
         app_mqtt_test app_pool_test app_buffer_test app_device_test \
-        app_uart_test ota_http_test ota_version_test gateway_test
+        app_uart_test app_device_pty_test ota_http_test ota_version_test gateway_test
 clean-gateway:
 	rm -f gateway gateway-aarch64
 	
