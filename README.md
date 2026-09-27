@@ -295,7 +295,7 @@ journalctl -u gateway -f            # 跟踪日志
 
 | 项 | 值 |
 |---|---|
-| 硬件 | 香橙派 3B（Allwinner H6，aarch64） |
+| 硬件 | 香橙派 3B（瑞芯微 RK3566，四核 Cortex-A55，aarch64） |
 | 系统 | Armbian（Debian 系，systemd） |
 | 串口 | `/dev/ttyS3`，UART3（设备树 overlay `uart3-m0`，40pin 引脚 27/28），115200 8N1 |
 | 云侧 | mosquitto MQTT Broker |
