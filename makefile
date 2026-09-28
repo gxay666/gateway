@@ -122,6 +122,14 @@ app_modbus_test: Test/app_modbus_test.c $(app_modbus) $(app_serial) $(app_common
 	./$@
 	-rm $@
 
+# 线程池边界与回归测试：重点钉住「残留消息队列里的野函数指针」——
+# 进程异常退出后队列留在内核里，里面的 Task 是上个进程镜像的地址，
+# 新进程取出来就是跳到野地址 → 崩溃 → daemon 重启 → 再崩 → 整机 reboot
+app_pool_edge_test: Test/app_pool_edge_test.c $(app_pool) $(log)
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -Iapp -lpthread -lrt
+	./$@
+	-rm $@
+
 # ══════════════════════════════════════════════════════════════
 #  部署用构建目标
 # ══════════════════════════════════════════════════════════════
@@ -172,7 +180,7 @@ cross-compile: $(SRCS)
         log_test cjson_test app_common_test app_message_test mqtt_test \
         app_mqtt_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
-        ota_http_test ota_version_test gateway_test
+        app_pool_edge_test ota_http_test ota_version_test gateway_test
 clean-gateway:
 	rm -f gateway gateway-aarch64
 	

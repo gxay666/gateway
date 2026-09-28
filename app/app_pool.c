@@ -3,6 +3,8 @@
 #include <mqueue.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sys/types.h>
 static char *MQ_NAME = "/app_pool_mq";
@@ -18,13 +20,49 @@ static void *thread_func(void *arg)
     // 不断循环接收任务并执行,如果没有任务则阻塞等待
     while (1)
     {
-        mq_receive(mq, (char *)&task, sizeof(Task), NULL);
+        /*
+         * mq_receive 失败时 task 仍是未初始化的栈垃圾，紧接着 task.func(arg)
+         * 就是跳到野地址。EINTR（被信号打断）是现实会发生的一种。
+         */
+        if (mq_receive(mq, (char *)&task, sizeof(Task), NULL) == -1)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            // 队列没了（EBADF 之类），再转下去只会空转刷日志
+            log_error("mq_receive 失败，worker 退出: %s", strerror(errno));
+            break;
+        }
         task.func(task.arg);
     }
-    return NULL; // 死循环，走不到这里；写上是为了消 -Wreturn-type
+    return NULL;
 }
 int app_pool_init(int size)
 {
+    /*
+     * 先删掉可能残留的同名队列，再创建。
+     *
+     * ⚠️ 这一步不是卫生习惯，是**防崩溃滚雪球**：
+     *   队列里存的 Task 是 { 函数指针, 参数 }，那是**上一个进程镜像的地址**。
+     *   进程异常退出时（app_pool_close 在生产路径从不被调用），队列连同里面
+     *   的 Task 留在内核里；新进程 mq_open 拿到同一个队列，worker 取出一条就
+     *   task.func(task.arg) → 跳到野地址 → SIGSEGV → daemon 重启 → 再崩一次
+     *   → fail_count 累加到 MAX_FAIL_COUNT → reboot(RB_AUTOBOOT)。
+     *
+     *   残留任务最多 10 条（mq_maxmsg），所以最多能连崩 11 次 —— 正好把整机
+     *   拖进重启。这个 bug 平时几乎不触发，但一旦进程开始崩溃就会自我放大。
+     *
+     * 顺带解决多实例：两个 gateway app 同时跑时，后启动的那个会拿到一条
+     * 全新的队列，而不是和前一个抢同一批任务。
+     *
+     * ENOENT（本来就没有）是正常情况。其他错误（如权限）记一笔但不拦启动 ——
+     * 队列已经被别的进程建好了也能用。
+     */
+    if (mq_unlink(MQ_NAME) == -1 && errno != ENOENT)
+    {
+        log_error("清理残留消息队列失败（继续启动）: %s", strerror(errno));
+    }
     // 初始化消息队列
     struct mq_attr attr;
     attr.mq_maxmsg = 10;
