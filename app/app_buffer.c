@@ -3,8 +3,8 @@
 #include <string.h>
 #include <stdlib.h>
 
-/** 单条消息的最大长度（1字节长度头 = 最大 255） */
-#define MAX_MESSAGE_SIZE 255
+/** 单条消息的最大长度（定义在 app_buffer.h，读方要按它开容器） */
+#define MAX_MESSAGE_SIZE APP_BUFFER_MAX_MESSAGE
 
 /**
  * @brief 初始化子缓冲区（分配内存并置零长度）
@@ -120,6 +120,18 @@ static void swap_buffer(Buffer *buffer)
 }
 
 /**
+ * @brief 消费掉读缓冲区里的第一条消息（取走或丢弃都走它）
+ * @note 调用者必须已持有 read_lock
+ */
+static void drop_first(SubBuffer *r_buffer, int data_len)
+{
+    // 把第一条之后的数据整体前移，覆盖掉第一条
+    memmove(r_buffer->ptr, r_buffer->ptr + 1 + data_len,
+            r_buffer->len - 1 - data_len);
+    r_buffer->len -= 1 + data_len;
+}
+
+/**
  * @brief 从读缓冲区读取一条消息（线程安全）
  * @param[in]     buffer   缓冲区指针
  * @param[out]    data_buf 接收数据的容器
@@ -150,11 +162,28 @@ int app_buffer_read(Buffer *buffer, char *data_buf, int buf_len)
         }
     }
     // 得到读缓冲区中第一个消息的长度
+    // （ptr 是 unsigned char*，长度头天然是 0~255，没有符号陷阱）
     int data_len = r_buffer->ptr[0];
-    // 如果消息长度大于接收容器的长度，则返回错误
+    /*
+     * 容器装不下这一帧 —— **丢弃并前进**，绝不能只 return -1。
+     *
+     * 只返回不消费的话，这一帧会永久卡在队首：读缓冲区永远非空 →
+     * swap_buffer 永远不触发（它只在 len == 0 时被调用）→ 写缓冲区单调
+     * 累积到满 → 此后**所有**上行数据永久丢弃，只能重启进程才能恢复。
+     *
+     * 现场表现是「日志一直在刷丢弃」，看着像串口出问题，根因却是一个
+     * 长度不匹配的帧。契约上写方允许 APP_BUFFER_MAX_MESSAGE 字节，
+     * 读方就必须给得起这么大的容器（见 app_buffer.h）。
+     */
     if (data_len > buf_len)
     {
-        log_error("消息长度大于接收容器的长度");
+        log_error("消息长度 %d 超过接收容器 %d，丢弃该帧", data_len, buf_len);
+        drop_first(r_buffer, data_len);
+        // 丢弃后读缓冲可能空了 —— 照样要让 swap 发生，否则写方还是被憋住
+        if (r_buffer->len == 0)
+        {
+            swap_buffer(buffer);
+        }
         // 解锁
         pthread_mutex_unlock(&buffer->read_lock);
         return -1;
@@ -162,10 +191,7 @@ int app_buffer_read(Buffer *buffer, char *data_buf, int buf_len)
     // 将读缓冲区中的第一个数据帧写入接收容器
     memcpy(data_buf, r_buffer->ptr + 1, data_len);
     // 移除读缓冲区中的第一个数据帧
-    // 将从 1+data_len 及后面的所有数据移动到 0 的位置
-    memmove(r_buffer->ptr, r_buffer->ptr + 1 + data_len, r_buffer->len - 1 - data_len);
-    // 更新读缓冲区的长度
-    r_buffer->len -= 1 + data_len;
+    drop_first(r_buffer, data_len);
     // 如果读缓冲区为空，尝试切换缓冲区
     if (r_buffer->len == 0)
     {

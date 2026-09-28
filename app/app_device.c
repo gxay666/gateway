@@ -134,7 +134,8 @@ static void *send_task_func(void *arg)
 {
     // Device *device = (Device *)arg;
     // 从上行缓冲区读取一帧数据（也就是字符数组消息）
-    char read_buf[128];
+    // 容器必须给得起 app_buffer 允许的最大帧，否则那一帧会永远读不出来
+    char read_buf[APP_BUFFER_MAX_MESSAGE];
     int data_len = app_buffer_read(device->up_buffer, read_buf,
                                    sizeof(read_buf));
     if (data_len == -1)
@@ -443,7 +444,7 @@ static void *write_task_func(void *arg)
 {
     // Device *device = (Device *)arg;
     // 从下行缓冲区读取一帧数据（也就是字符数组消息）
-    char chars_msg[128];
+    char chars_msg[APP_BUFFER_MAX_MESSAGE];
     int msg_len = app_buffer_read(device->down_buffer, chars_msg,
                                   sizeof(chars_msg));
     if (msg_len == -1)
@@ -482,7 +483,8 @@ static void *write_task_func(void *arg)
 static int receive_msg_callback(char *json)
 {
     // 将接收到的 JSON 消息转换为字符数组消息
-    char chars_msg[128];
+    // 同样按 APP_BUFFER_MAX_MESSAGE 开 —— 它写进的 down_buffer 就是这个契约
+    char chars_msg[APP_BUFFER_MAX_MESSAGE];
     int msg_len = app_message_jsonToChars(json, chars_msg,
                                           sizeof(chars_msg));
     if (msg_len == -1)

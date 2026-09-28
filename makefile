@@ -67,6 +67,15 @@ app_buffer_test: Test/app_buffer_test.c $(app_buffer) $(log)
 	-$(CC) $^ -o $@ -IThirdparty -Iapp
 	-./$@
 	-rm $@
+
+# 缓冲区边界与回归测试：重点钉住「超长帧必须被丢弃并前进」——
+# 读方容器不够时若只 return -1 而不消费，那一帧会永久卡在队首，
+# swap 永不触发、写缓冲单调累积到满，整条上行链路永久死亡。
+# 同样刻意不加 - 前缀，失败要让 make 报错
+app_buffer_edge_test: Test/app_buffer_edge_test.c $(app_buffer) $(log)
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -Iapp
+	./$@
+	-rm $@
 app_device_test: Test/app_device_test.c $(app_device) $(log) $(app_buffer) $(app_pool) $(app_message) $(json) $(app_common) $(app_mqtt) $(app_uart) $(app_serial)
 	-$(CC) $^ -o $@ -IThirdparty -Iapp -lpaho-mqtt3c
 	-./$@
@@ -162,7 +171,7 @@ cross-compile: $(SRCS)
 .PHONY: cross-compile clean-gateway \
         log_test cjson_test app_common_test app_message_test mqtt_test \
         app_mqtt_test app_pool_test app_buffer_test app_device_test \
-        app_uart_test app_device_pty_test app_modbus_test \
+        app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         ota_http_test ota_version_test gateway_test
 clean-gateway:
 	rm -f gateway gateway-aarch64

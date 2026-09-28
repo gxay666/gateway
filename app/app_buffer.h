@@ -1,6 +1,18 @@
 #if !defined(__APP_BUFFER_H)
 #define __APP_BUFFER_H
 #include <pthread.h>
+
+/**
+ * 单条消息的最大长度
+ *
+ * 由「1 字节长度头」决定，最大 255。
+ *
+ * ⚠️ **读方给的容器必须至少这么大**，否则 app_buffer_read 永远读不出超长帧。
+ *    app_device.c 的 read_buf / chars_msg 就是按它开的 —— 曾经它们写死 128，
+ *    而写方允许 255，这个契约不一致差点变成「整条上行链路永久卡死」。
+ */
+#define APP_BUFFER_MAX_MESSAGE 255
+
 // 小缓冲区
 typedef struct
 {
