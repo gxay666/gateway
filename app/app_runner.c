@@ -1,7 +1,7 @@
 #include "app_device.h"
 #include "unistd.h"
 #include "stdlib.h"
-#include "app_uart.h"
+#include "app_modbus.h"
 #include "app_pool.h"
 #include "app_mqtt.h"
 #include "log/log.h"
@@ -36,44 +36,15 @@ static void log_lock_cb(bool lock, void *udata)
     }
 }
 
-/** 心跳日志的最小间隔（毫秒） */
-#define HEARTBEAT_INTERVAL_MS 10000
-
-/** 上次打心跳日志的时间 */
-static long heartbeat_last_log_ms = 0;
-
-/**
- * 空闲钩子：证明读线程还活着，并报告距上次收到数据过了多久
+/*
+ * 注意：这里原来装过一个「读线程心跳」钩子（每 10 秒打一条「读线程存活」）。
+ * 现在不能再装了 —— Device 只有 on_idle 一个槽位，Modbus 的状态机就住在里面，
+ * 再装一次会把它整个覆盖掉，主站从此不再轮询。
  *
- * 两个作用：
- *   ① 让 poll + on_idle 这条新路径在本次改造中就被真实跑起来，不至于
- *      变成「没人走的新代码」，等 Modbus 阶段才发现问题是坏的
- *   ② 485 现场「对端沉默」和「读线程死了」是两种完全不同的故障，
- *      没有心跳分不出来
- *
- * ⚠️ 它每个 poll 周期（10ms）都会被调用一次，日志必须做时间节流，
- *    否则一秒上百行，把真正有用的信息全冲掉
+ * 心跳当初要解决的两个问题，现在由 Modbus 自己的日志覆盖：
+ *   「对端沉默」→ 超时/重试/判离线都有 log
+ *   「读线程死了」→ 请求不再出现，一眼可见
  */
-static void uart_heartbeat(Device *device)
-{
-    long now = app_common_getCurrentTime();
-    // 时钟回拨时 now - last 会变负，当成「刚打过」处理
-    if (now >= heartbeat_last_log_ms &&
-        now - heartbeat_last_log_ms < HEARTBEAT_INTERVAL_MS)
-    {
-        return;
-    }
-    heartbeat_last_log_ms = now;
-    if (device->last_rx_time == 0)
-    {
-        log_debug("读线程存活：本次运行尚未收到任何数据");
-    }
-    else
-    {
-        log_debug("读线程存活：距上次收到数据 %ld ms",
-                  now - device->last_rx_time);
-    }
-}
 
 int app_runner_run()
 {
@@ -91,16 +62,12 @@ int app_runner_run()
         log_error("设备初始化失败: %s", DEVICE_FILE);
         return -1;
     }
-    // 初始化串口：配 termios + 装配 post_read / pre_write 钩子
-    if (app_uart_init(device) != 0)
+    // 初始化 Modbus 主站：配串口 + 校验轮询表 + 装配钩子
+    if (app_modbus_init(device) != 0)
     {
-        log_error("串口初始化失败: %s", DEVICE_FILE);
+        log_error("Modbus 主站初始化失败: %s", DEVICE_FILE);
         return -1;
     }
-    // 装心跳钩子。有没有钩子决定了读线程的行为：
-    // 装了 → poll 按 poll_timeout_ms 醒来；没装 → 永久阻塞（改造前的老行为）
-    device->on_idle = uart_heartbeat;
-    device->poll_timeout_ms = 10;
     // 启动设备
     if (app_device_start() != 0)
     {

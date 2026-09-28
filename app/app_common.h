@@ -8,6 +8,15 @@
 long app_common_getCurrentTime();
 
 /**
+ * @brief 获取单调时钟（毫秒），自开机起算，不受 NTP 校时影响
+ *
+ * 超时 / 重试 / 周期这类判断必须用它，不要用 getCurrentTime（墙上时钟会被回拨）
+ *
+ * @return long 单调毫秒数（只有差值有意义）
+ */
+long app_common_getMonoTimeMs();
+
+/**
  * @brief 字符数组转为对应的十六进制字符串
  * @param chars 字符数组
  * @param chars_len 字符数组长度

@@ -75,6 +75,13 @@ int app_device_start();
  */
 int app_device_writeFrame(char *data, int len);
 /**
+ * 把一帧交给上行链路（写上行缓冲区 + 通知线程池发 MQTT）
+ *
+ * 协议模块的上行出口 —— send_task_func 是 static，只能从这里走
+ * @return 0:成功 -1:失败
+ */
+int app_device_sendUp(char *buf, int len);
+/**
  * 销毁设备
  */
 void app_device_destroy();

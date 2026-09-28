@@ -89,8 +89,16 @@ static const char *baud_name(BraudRate rate)
 {
     switch (rate)
     {
+    case BR_4800:
+        return "4800";
     case BR_9600:
         return "9600";
+    case BR_19200:
+        return "19200";
+    case BR_38400:
+        return "38400";
+    case BR_57600:
+        return "57600";
     case BR_115200:
         return "115200";
     default:

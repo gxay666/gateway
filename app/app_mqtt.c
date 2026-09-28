@@ -132,6 +132,19 @@ void app_mqtt_close()
  */
 int app_mqtt_send(char *json)
 {
+    /*
+     * MQTT 没连上时，client 已经被 app_mqtt_init 的失败路径 destroy 成 NULL 了。
+     * 不挡这一下就是空指针解引用 —— 崩的是**整个网关进程**，而且没有任何
+     * 崩溃日志，现场表现是「网关跑一会儿就没了」，根因却在启动时的网络故障。
+     *
+     * 这个 bug 在 RS485/Modbus 改造前就存在：只要 broker 连不上，
+     * 第一帧上行就会打死进程。串口侧收到数据正是触发条件。
+     */
+    if (client == NULL)
+    {
+        log_error("MQTT 未连接，丢弃上行消息");
+        return -1;
+    }
     // 发布消息
     pubmsg.payload = json;
     pubmsg.payloadlen = strlen(json);

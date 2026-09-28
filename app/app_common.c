@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h> // timeval / gettimeofday()
+#include <time.h>     // timespec / clock_gettime()
 /**
  * 获取当前时间戳（毫秒级）
  * @return 返回当前时间的毫秒时间戳
@@ -16,6 +17,25 @@ long app_common_getCurrentTime()
     // tv_usec: 存储微秒数（1秒 = 1000000微秒）
     return tv.tv_sec * 1000 + tv.tv_usec / 1000;
     // tv_sec: 秒 tv_usec:微秒
+}
+
+/**
+ * 获取单调时钟（毫秒级，自开机起算）
+ *
+ * 和 getCurrentTime 的区别：这个用 CLOCK_MONOTONIC，不受 NTP 校时、手动改时间、
+ * OTA 改时间的影响，永远只增不减。
+ *
+ * 凡是「超时 / 重试 / 周期」这类判断都必须用它。用墙上时钟的后果不是算错几毫秒，
+ * 而是：开机时 NTP 把时间往回拨，`now >= deadline` 就可能长时间不成立 ——
+ * 状态机静默卡死在「等待响应」，且永远不报超时，日志里一片安静。
+ *
+ * @return 单调毫秒数（只保证差值有意义，绝对值无意义）
+ */
+long app_common_getMonoTimeMs()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 /**

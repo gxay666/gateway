@@ -2,10 +2,14 @@
 #define __APP_SERIAL_H
 #include <termios.h>
 #include "app_device.h"
-// 波特率枚举
+// 波特率枚举（覆盖工业现场常见档位：Modbus 从站铭牌上多是 4800/9600/19200）
 typedef enum
 {
+    BR_4800 = B4800,
     BR_9600 = B9600,
+    BR_19200 = B19200,
+    BR_38400 = B38400,
+    BR_57600 = B57600,
     BR_115200 = B115200,
 } BraudRate;
 // 校验位枚举

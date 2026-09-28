@@ -163,19 +163,29 @@ static void *send_task_func(void *arg)
 }
 
 /**
- * @brief 把读到的一帧交出去：写上行缓冲区 + 通知线程池发 MQTT。
+ * @brief 把一帧交给上行链路：写上行缓冲区 + 通知线程池发 MQTT。
  *
- * 写成功才注册任务 —— 以前不管写没写成都注册，worker 醒来发现缓冲区是空的，
- * 打一行「读缓冲区为空，无法读取数据」，排查串口问题时极具误导性。
+ * 供 post_read 和 on_idle 两条路径共用 —— 协议模块（如 app_modbus）的响应
+ * 是请求触发的，CRC 一校验通过就该立刻上报，不能等下一批总线流量。
+ *
+ * @note 本函数是唯一能把帧送出去的出口。send_task_func 是 static，
+ *       协议模块叫不到它，所以必须从这里走。
+ * @return int 0:成功 -1:失败
  */
-static void deliver_frame(char *buf, int len)
+int app_device_sendUp(char *buf, int len)
 {
+    if (device == NULL || buf == NULL || len <= 0)
+    {
+        return -1;
+    }
+    // 写成功才注册任务 —— 以前不管写没写成都注册，worker 醒来发现缓冲区是空的，
+    // 打一行「读缓冲区为空，无法读取数据」，排查串口问题时极具误导性
     if (app_buffer_write(device->up_buffer, buf, len) != 0)
     {
         log_error("写入上行缓冲区失败，丢弃这一帧");
-        return;
+        return -1;
     }
-    app_pool_registerTask(send_task_func, device);
+    return app_pool_registerTask(send_task_func, device);
 }
 
 /**
@@ -278,7 +288,7 @@ static void *read_thread_func(void *arg)
                     while (len > 0)
                     {
                         // 将读取的数据写入到上行缓冲区
-                        deliver_frame(buffer, len);
+                        app_device_sendUp(buffer, len);
                         // 0 = 没有新字节，只是从残留缓冲里再取一帧
                         len = device->post_read(buffer, 0);
                     }
@@ -286,7 +296,7 @@ static void *read_thread_func(void *arg)
                 else
                 {
                     // 没装配钩子：原样转发
-                    deliver_frame(buffer, len);
+                    app_device_sendUp(buffer, len);
                 }
             }
             else if (len < 0 && errno == EINTR)

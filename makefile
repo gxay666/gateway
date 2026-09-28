@@ -8,6 +8,7 @@ app_pool:=app/app_pool.h app/app_pool.c
 app_buffer := app/app_buffer.h app/app_buffer.c
 app_device := app/app_device.h app/app_device.c
 app_uart := app/app_uart.h app/app_uart.c
+app_modbus := app/app_modbus.h app/app_modbus.c
 ota_http:= OTA/ota_http.c OTA/ota_http.h
 ota_version:= OTA/ota_version.c OTA/ota_version.h
 
@@ -20,8 +21,12 @@ IPATHS := -IThirdparty -Iapp -IOTA -Idaemon
 # 消息队列是独立的库，不显式链接会报 undefined reference to pthread_create / mq_open。
 # 新 glibc 已合并进 libc，加上也无害。
 LLIBS := -lpaho-mqtt3c -lcurl -lcrypto -lpthread -lrt
+# 主构建里的协议实现只有 app_modbus（Modbus RTU 主站）。
+# app_uart（AA55 私有分帧）已退居「参考实现」：文件保留、单测仍显式链接它
+# （app_uart_test / app_device_pty_test），但不再进主二进制 —— 否则会出现
+# 「两个协议实现都被编进来，到底哪个在跑」这种没必要的困惑。
 OBJS := $(app_common) $(log) $(json) $(app_message) $(app_mqtt) $(app_buffer) \
-$(app_pool) $(app_device) $(app_uart) $(app_serial) $(app_runner) \
+$(app_pool) $(app_device) $(app_modbus) $(app_serial) $(app_runner) \
 $(ota_http) $(ota_version) $(daemon_sub_process) $(daemon_runner)
 
 SRCS := main.c $(OBJS)
@@ -100,6 +105,14 @@ app_device_pty_test: Test/app_device_pty_test.c $(app_device) $(app_serial) \
 	./$@
 	-rm $@
 
+# Modbus 纯协议逻辑单测：无串口硬件、无线程、零真实等待（时钟可注入）
+# 链接里**故意不含** app_device.c —— 测试自己提供 app_device_sendUp 与
+# app_device_writeFrame 两个桩，断言就看这两个记录器
+app_modbus_test: Test/app_modbus_test.c $(app_modbus) $(app_serial) $(app_common) $(log)
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -Iapp
+	./$@
+	-rm $@
+
 # ══════════════════════════════════════════════════════════════
 #  部署用构建目标
 # ══════════════════════════════════════════════════════════════
@@ -108,8 +121,24 @@ app_device_pty_test: Test/app_device_pty_test.c $(app_device) $(app_serial) \
 # 注意用 $(filter %.c,$^) 而不是 $^：$^ 会把 SRCS 里的 15 个 .h 也喂给 gcc，
 # 而 gcc 会把它们当预编译头编译一遍再扔掉 —— 实测白白多花 35% 的编译时间，
 # 产物字节完全一样。依赖关系不受影响（头文件改了照样触发重编）。
-gateway: $(SRCS)
+# 依赖里显式带上 makefile：make 默认**不会**因为 makefile 自身改动而重建目标。
+# 少了这一条，改了下面这些 -D 宏或 CFLAGS 之后 make 会说「已是最新」，
+# 你跑的还是旧二进制 —— 而且新加的宏在 strings 里查不到，极难往这上面想。
+gateway: $(SRCS) makefile
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
+
+# ── PC 自测版：设备路径指到一对 PTY 的从端，用假从站跑通全链路 ──
+# 不接 485 硬件、不接真从站，就能看到主站发请求 / 重试 / 解码 / 上报。
+#
+# ADDRESS 覆盖成 127.0.0.1:9 是必须的：默认地址指向手机热点网段，
+# 不在那个网里时 MQTTClient_connect 会**阻塞到 TCP 超时**（分钟级），
+# 而它跑在 app_device_init 之前 —— 表现为「进程活着但一行日志都没有」。
+# 指到本地必然拒绝的端口就会立刻 ECONNREFUSED，流程继续往下走。
+# 上行随后会报「发送消息到 MQTT 服务器失败」—— 那恰好证明帧已经走到了
+# app_mqtt_send，正是我们要看的。
+gateway-pc: $(SRCS) makefile
+	$(CC) $(CFLAGS) -DDEVICE_FILE='"/tmp/ttyGW"' -DADDRESS='"tcp://127.0.0.1:9"' \
+	      $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
 
 # ── 交叉编译（香橙派 3B / aarch64）─────────────────────────────
 # 依赖：sudo apt install gcc-aarch64-linux-gnu
@@ -133,7 +162,8 @@ cross-compile: $(SRCS)
 .PHONY: cross-compile clean-gateway \
         log_test cjson_test app_common_test app_message_test mqtt_test \
         app_mqtt_test app_pool_test app_buffer_test app_device_test \
-        app_uart_test app_device_pty_test ota_http_test ota_version_test gateway_test
+        app_uart_test app_device_pty_test app_modbus_test \
+        ota_http_test ota_version_test gateway_test
 clean-gateway:
 	rm -f gateway gateway-aarch64
 	

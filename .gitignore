@@ -20,6 +20,7 @@ Test/make_test/main
 Test/io/*.log
 Test/io/love2.txt
 
-# 部署产物（make gateway / make cross-compile）
+# 部署产物（make gateway / make cross-compile / make gateway-pc）
 /gateway
 /gateway-aarch64
+/gateway-pc

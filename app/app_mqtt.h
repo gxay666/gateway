@@ -11,11 +11,22 @@
 #ifndef ADDRESS
 #define ADDRESS "tcp://192.168.63.181:1883"
 #endif
+// 下面几个同样用 #ifndef 包住：裸 #define 会让 make 时的 -D 覆盖静默失效
+#ifndef CLIENTID
 #define CLIENTID "b253ba38-daf6-4b37-984f-5d8fdc6a1cfb" //  定义客户端的唯一标识符
-#define TOPIC_PULL "remote_to_gateway"                  // 订阅的主题
-#define TOPIC_PUSH "gateway_to_remote"                  // 发送消息的主题
-#define QOS 1                                           // 至少一次
-#define TIMEOUT 10000L                                  // 超时时间
+#endif
+#ifndef TOPIC_PULL
+#define TOPIC_PULL "remote_to_gateway" // 订阅的主题
+#endif
+#ifndef TOPIC_PUSH
+#define TOPIC_PUSH "gateway_to_remote" // 发送消息的主题
+#endif
+#ifndef QOS
+#define QOS 1 // 至少一次
+#endif
+#ifndef TIMEOUT
+#define TIMEOUT 10000L // 超时时间
+#endif
 
 /**
  *@brief  MQTT初始化
