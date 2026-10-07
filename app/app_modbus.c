@@ -388,36 +388,73 @@ static void check_alarms(int idx, const ModbusPoll *p, const float *vals, int va
             limit = f->lo;
         }
 
-        char msg[64];
+        // 缓冲上限和 send_up 的检查对齐（MODBUS_MSG_MAX），这样下面的
+        // 「n 超了就丢弃」等价于「send_up 会拒绝的都不发」，两者不会打架
+        char msg[MODBUS_MSG_MAX + 1];
         int n;
+        int next_state; // 只在发送成功后才提交，见下
         if (over && !g_alarm[idx][fi])
         {
-            g_alarm[idx][fi] = 1;
+            next_state = 1;
             n = snprintf(msg, sizeof(msg), "ALARM %s=%.*f%s%s%.*f",
                          f->label, decimals_for(f->scale), (double)vals[fi],
                          f->unit != NULL ? f->unit : "",
                          vals[fi] > limit ? ">" : "<",
                          decimals_for(f->scale), (double)limit);
-            log_error("记录 %d 字段 %s 越限：%.*f（阈值 %.*f）", idx, f->label,
-                      decimals_for(f->scale), (double)vals[fi],
-                      decimals_for(f->scale), (double)limit);
         }
         else if (!over && g_alarm[idx][fi])
         {
-            g_alarm[idx][fi] = 0;
+            next_state = 0;
             n = snprintf(msg, sizeof(msg), "CLEAR %s=%.*f%s",
                          f->label, decimals_for(f->scale), (double)vals[fi],
                          f->unit != NULL ? f->unit : "");
-            log_debug("记录 %d 字段 %s 恢复正常", idx, f->label);
         }
         else
         {
             continue; // 无边沿，不上报
         }
 
-        if (n > 0)
+        /*
+         * snprintf 返回的是「本来要写多少」，不是「实际写了多少」。
+         * 被截断时 n 会大于缓冲容量，而 send_up 只挡 > MODBUS_MSG_MAX 的，
+         * 于是 n 落在 (sizeof(msg), MODBUS_MSG_MAX] 这段时它会照着 n 去
+         * memcpy，读越界的栈。所以这里必须拦住截断，不能只判 n > 0。
+         */
+        if (n <= 0 || n > MODBUS_MSG_MAX)
         {
-            send_up(p->slave, MODBUS_IDX_ALARM, msg, n);
+            log_error("记录 %d 字段 %s 的告警消息过长（需 %d 字节，上限 %d），丢弃这条边沿",
+                      idx, f->label, n, MODBUS_MSG_MAX);
+            continue;
+        }
+
+        /*
+         * 顺序是「先发，发成功了才提交状态」—— 反过来会**永久丢告警**。
+         *
+         * send_up 是可能失败的：上行缓冲区满、线程池注册任务失败，都会
+         * 让它返回 -1，那一帧就真的没了。若此时 g_alarm 已经写成「已上报」，
+         * 这条边沿再也不会触发 —— 现场看一切正常，实际告警从没出去过，
+         * 而且下个周期不会重试。
+         *
+         * 不提交的话，下一个轮询周期同一条边沿会重新命中并重试；
+         * 代价只是持续失败时每个周期多一次尝试。
+         */
+        if (send_up(p->slave, MODBUS_IDX_ALARM, msg, n) != 0)
+        {
+            log_error("记录 %d 字段 %s 的告警上报失败，状态不提交，下个周期重试",
+                      idx, f->label);
+            continue;
+        }
+        g_alarm[idx][fi] = next_state;
+
+        if (next_state)
+        {
+            log_error("记录 %d 字段 %s 越限：%.*f（阈值 %.*f）", idx, f->label,
+                      decimals_for(f->scale), (double)vals[fi],
+                      decimals_for(f->scale), (double)limit);
+        }
+        else
+        {
+            log_debug("记录 %d 字段 %s 恢复正常", idx, f->label);
         }
     }
 }

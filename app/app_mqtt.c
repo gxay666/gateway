@@ -10,9 +10,6 @@
 #include "log/log.h"
 #include <string.h>
 
-/** @brief 发布消息时复用的消息结构体，初始化为默认值 */
-static MQTTClient_message pubmsg = MQTTClient_message_initializer;
-
 /** @brief 全局 MQTT 客户端句柄 */
 static MQTTClient client;
 /** @brief 连接参数，初始化为默认值 */
@@ -145,7 +142,28 @@ int app_mqtt_send(char *json)
         log_error("MQTT 未连接，丢弃上行消息");
         return -1;
     }
-    // 发布消息
+    if (json == NULL)
+    {
+        log_error("上行消息为空，丢弃");
+        return -1;
+    }
+
+    /*
+     * pubmsg 必须是**每次调用的局部变量**，不能是文件级 static。
+     *
+     * 线程池是 app_pool_init(5) —— 5 个 worker 都在跑 send_task_func，
+     * 所以本函数是真并发。静态共享一份结构体的后果：
+     *   - A 刚把 payload 指向自己的 json，B 就把这个指针覆盖掉，
+     *     A 的 publishMessage 发出去的是 B 的内容（串消息）
+     *   - 更糟的是 A 返回后 free(json)，B 手里的 payload 就成了悬垂指针，
+     *     paho 在它上面 memcpy 等于读已释放内存
+     *
+     * 放栈上就没有共享状态，代价只是一个结构体的初始化。
+     *
+     * 这里能安全地让调用方在返回后 free(json)：QOS=1，
+     * paho 在 publishMessage 返回前会把 payload 拷进自己的重传队列。
+     */
+    MQTTClient_message pubmsg = MQTTClient_message_initializer;
     pubmsg.payload = json;
     pubmsg.payloadlen = strlen(json);
     pubmsg.qos = QOS;
