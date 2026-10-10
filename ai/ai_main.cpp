@@ -64,6 +64,20 @@ extern "C"
 /* 帧率日志周期 */
 #define AI_STATS_PERIOD_MS 10000
 
+/*
+ * 边沿触发的**去抖帧数**：状态变化要连续这么多帧都成立才认。
+ *
+ * ⚠️ 这个不是可有可无的润色，是实测踩出来的：
+ *    分数在阈值（0.25）附近抖动时，逐帧判断会产出**每帧一对**的
+ *    「目标出现 / 目标消失」—— 实测 apple 的分数在 0.29~0.38 之间跳，
+ *    几乎每一帧都在翻转。18 fps 下就是 36 条/秒，**比每帧打一条还糟**。
+ *
+ *    4 帧 @18fps ≈ 220 ms：既压住了抖动，又不会让真实事件的延迟变得可见。
+ *    指标是「同一状态连续成立」，不是「连续 N 帧都有目标」——
+ *    所以「一直有目标」也会被正确识别为不变的稳定状态。
+ */
+#define AI_EDGE_DEBOUNCE 4
+
 /* ═══════════════════════════════════════════════════════ */
 
 static volatile sig_atomic_t g_running = 1;
@@ -102,6 +116,88 @@ static void usage(const char *argv0)
     printf("  标签  默认 %s\n", AI_LABELS_DEFAULT);
     printf("  设备  默认 %s\n", AI_DEVICE_DEFAULT);
     printf("\n这个进程是被守护进程拉起的，通常不用手动跑。\n");
+}
+
+/**
+ * 把这一帧检测到的**类别集合**压成一个有序签名（只关心有哪些类，不管坐标）。
+ */
+static int det_signature(const AiDet *d, int n, int *out, int cap)
+{
+    int cnt = 0;
+    for (int i = 0; i < n && cnt < cap; i++)
+    {
+        bool dup = false;
+        for (int j = 0; j < cnt; j++)
+        {
+            if (out[j] == d[i].cls)
+            {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+        {
+            out[cnt++] = d[i].cls;
+        }
+    }
+    /* 排序，保证同一个集合无论检测顺序如何都得到同一个签名 */
+    for (int i = 0; i < cnt; i++)
+    {
+        for (int j = i + 1; j < cnt; j++)
+        {
+            if (out[j] < out[i])
+            {
+                int t = out[i];
+                out[i] = out[j];
+                out[j] = t;
+            }
+        }
+    }
+    return cnt;
+}
+
+static bool sig_equal(const int *a, int an, const int *b, int bn)
+{
+    return an == bn && (an <= 0 || memcmp(a, b, sizeof(int) * an) == 0);
+}
+
+/** 状态变化被确认后打一条日志 */
+static void log_edge(AiCapture *cap, AiEngine *eng, const AiDet *dets, int n, int sig_n)
+{
+    if (sig_n == 0)
+    {
+        log_info("目标消失：画面清空");
+        return;
+    }
+
+    AiLetterbox lb;
+    ai_capture_getLetterbox(cap, &lb);
+    char buf[256];
+    int  off = 0;
+    for (int i = 0; i < n && off < (int)sizeof(buf) - 40; i++)
+    {
+        /* 同类只报第一个，避免刷屏 */
+        bool first = true;
+        for (int j = 0; j < i; j++)
+        {
+            if (dets[j].cls == dets[i].cls)
+            {
+                first = false;
+                break;
+            }
+        }
+        if (!first)
+        {
+            continue;
+        }
+        float x1, y1, x2, y2;
+        /* 坐标要反映射回**原图**坐标系 —— 漏了这步框会整体偏 */
+        ai_engine_mapToSource(&dets[i], &lb, AI_CAP_W, AI_CAP_H, &x1, &y1, &x2, &y2);
+        off += snprintf(buf + off, (size_t)(sizeof(buf) - off), "%s(%.2f)@(%d,%d) ",
+                        ai_engine_className(eng, dets[i].cls),
+                        dets[i].score, (int)x1, (int)y1);
+    }
+    log_info("目标出现：共 %d 个框，类别 %s", n, buf);
 }
 
 int main(int argc, char **argv)
@@ -143,6 +239,15 @@ int main(int argc, char **argv)
     int      capture_lost_count = 0;
     double   stats_t0 = 0;
     uint64_t stats_frames = 0;
+
+    /* 边沿触发 + 去抖的状态。
+     * conf_n 初值 -1：保证第一帧无论有没有目标都会被当成一次「变化」，
+     * 好确认链路是活的。（但走的是去抖路径，要连续 AI_EDGE_DEBOUNCE 帧才确认。） */
+    int conf_sig[AI_MAX_DET];
+    int conf_n   = -1;
+    int cand_sig[AI_MAX_DET];
+    int cand_n   = -1;
+    int cand_cnt = 0;
 
     /* ═══════════ 外层：设备生命周期（拔插自愈） ═══════════ */
     while (g_running)
@@ -198,23 +303,44 @@ int main(int argc, char **argv)
             }
             stats_frames++;
 
-            /* 结果先打日志。真正的「融合判断 + 只把结论上云」是阶段 4 的事。 */
-            if (n > 0)
+            /* ── 边沿触发的结果日志 ──
+             *
+             * ⚠️ **不能每帧打一条**：跑满 18 fps 就是 18 条/秒，
+             *    在 SD 卡的 /root/gateway.log 上约 130 MB/天 —— 几天就把盘刷满。
+             *    守护进程自己也因为同样的理由把日志级别提到了 INFO
+             *    （daemon_runner.c:28-30）。
+             *
+             * 这里只关心「有哪些类别的目标」这个**状态**，状态变了才记一条：
+             *   目标出现 → 记一次
+             *   目标消失 → 记一次
+             *   画面里一直有同一个东西 → 不记（周期的帧率日志会带出它还在）
+             *
+             * 这正是方案 §六 给上报定的策略（边沿触发、不是定频）——
+             * 阶段 4 往云端报的时候用的是同一套判据，所以现在就把语义对齐。 */
+            int sig[AI_MAX_DET];
+            int sig_n = det_signature(dets, n, sig, AI_MAX_DET);
+
+            if (sig_equal(sig, sig_n, conf_sig, conf_n))
             {
-                AiLetterbox lb;
-                ai_capture_getLetterbox(cap, &lb);
-                char buf[256];
-                int  off = 0;
-                for (int i = 0; i < n && off < (int)sizeof(buf) - 40; i++)
+                cand_cnt = 0;          /* 还是已确认的状态，候选清零 */
+            }
+            else if (sig_equal(sig, sig_n, cand_sig, cand_n))
+            {
+                /* 候选状态又成立了一帧 —— 连续够久才认 */
+                if (++cand_cnt >= AI_EDGE_DEBOUNCE)
                 {
-                    float x1, y1, x2, y2;
-                    ai_engine_mapToSource(&dets[i], &lb, AI_CAP_W, AI_CAP_H,
-                                          &x1, &y1, &x2, &y2);
-                    off += snprintf(buf + off, (size_t)(sizeof(buf) - off), "%s%.2f(%d,%d) ",
-                                    ai_engine_className(eng, dets[i].cls),
-                                    dets[i].score, (int)x1, (int)y1);
+                    log_edge(cap, eng, dets, n, sig_n);
+                    memcpy(conf_sig, sig, sizeof(int) * sig_n);
+                    conf_n   = sig_n;
+                    cand_cnt = 0;
                 }
-                log_info("检测到 %d 个目标：%s", n, buf);
+            }
+            else
+            {
+                /* 换了一个新的候选状态，重新计数 */
+                memcpy(cand_sig, sig, sizeof(int) * sig_n);
+                cand_n   = sig_n;
+                cand_cnt = 1;
             }
 
             /* ── 周期帧率日志 ──
@@ -226,9 +352,27 @@ int main(int argc, char **argv)
                 AiCaptureStats st;
                 ai_capture_getStats(cap, &st);
                 double sec = (now - stats_t0) / 1000.0;
-                log_info("帧率 %.1f fps（区间内处理 %llu 帧，累计丢 %llu、超时 %llu、"
-                         "设备失联 %d 次）",
+
+                /* 心跳里**带上当前状态** —— 否则「画面里一直有目标」这种情况
+                 * 会因为边沿触发而**一条日志都不产生**，看日志的人分不清
+                 * 「一直检测到」和「AI 进程已经死了」。
+                 * 这就是方案 §六 说的「持续有目标时不报，另加低频心跳」。 */
+                char cur[160] = "无目标";
+                if (conf_n > 0)
+                {
+                    int off = 0;
+                    cur[0] = '\0';
+                    for (int i = 0; i < conf_n && off < (int)sizeof(cur) - 24; i++)
+                    {
+                        off += snprintf(cur + off, sizeof(cur) - (size_t)off, "%s ",
+                                        ai_engine_className(eng, conf_sig[i]));
+                    }
+                }
+
+                log_info("帧率 %.1f fps｜当前：%s｜本周期 %llu 帧，累计丢 %llu、"
+                         "超时 %llu、设备失联 %d 次",
                          sec > 0 ? stats_frames / sec : 0.0,
+                         cur,
                          (unsigned long long)stats_frames,
                          (unsigned long long)st.frames_skipped,
                          (unsigned long long)st.timeouts,
