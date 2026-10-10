@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <termios.h> // tcflush
 
 /* ══════════════════════════════════════════════════════════════
@@ -78,6 +79,84 @@ static int g_req_len = 0;
 /** 接收累积缓冲 */
 static unsigned char g_rx[MODBUS_ADU_MAX * 2];
 static int g_rx_len = 0;
+
+/*
+ * 采集快照（阶段 4 融合判断的输入）。
+ *
+ * ⚠️ 这是全模块**唯一**需要锁的状态：读线程写（每次成功解码 / 判离线），
+ *    融合判断所在的那个线程读。临界区只有一次结构体拷贝（几微秒），
+ *    而且**绝不在锁内调 log_***（日志库有自己的锁，没必要把两把锁的顺序
+ *    变成需要论证的东西）。
+ *    其余状态（g_state / g_offline / g_alarm …）仍然由读线程独占，不加锁。
+ */
+static pthread_mutex_t g_snap_mtx = PTHREAD_MUTEX_INITIALIZER;
+static ModbusPollSnap g_snap[MODBUS_MAX_POLL];
+
+/* ══════════════════════════════════════════════════════════════
+ *  内部：快照与越限判定
+ * ══════════════════════════════════════════════════════════════ */
+
+/**
+ * @brief 越限判定：返回 1 表示越限，并把命中的阈值写到 *limit_out。
+ *
+ * 抽出来是为了让 check_alarms（上行告警）和快照（融合判断）**用同一套判定**
+ * —— 两处各写一遍，迟早会漂移（改了一处忘了另一处，表现为"告警报了但融合说正常"）。
+ */
+static int field_over(const ModbusField *f, float v, float *limit_out)
+{
+    if (f->hi != 0.0f && v > f->hi)
+    {
+        *limit_out = f->hi;
+        return 1;
+    }
+    if (f->lo != 0.0f && v < f->lo)
+    {
+        *limit_out = f->lo;
+        return 1;
+    }
+    return 0;
+}
+
+/** 把最近一次解码结果写进快照（读线程调用，自带锁） */
+static void snapshot_update(int idx, const ModbusPoll *p, const float *vals)
+{
+    int fi = 0;
+    float limit;
+
+    if (idx < 0 || idx >= MODBUS_MAX_POLL)
+    {
+        return;
+    }
+
+    pthread_mutex_lock(&g_snap_mtx);
+    g_snap[idx].n = 0;
+    for (const ModbusField *f = p->fields; f->label != NULL && fi < MODBUS_MAX_FIELD; f++, fi++)
+    {
+        ModbusFieldSnap *s = &g_snap[idx].fields[fi];
+        s->label = f->label;
+        s->value = vals[fi];
+        s->lo = f->lo;
+        s->hi = f->hi;
+        s->unit = f->unit;
+        s->over = field_over(f, vals[fi], &limit);
+        g_snap[idx].n = fi + 1;
+    }
+    g_snap[idx].updated_ms = g_now_ms();
+    g_snap[idx].online = 1;
+    pthread_mutex_unlock(&g_snap_mtx);
+}
+
+/** 判离线时更新快照的在线标志（**保留最后一次的值**，不伪造成"清零"） */
+static void snapshot_setOffline(int idx)
+{
+    if (idx < 0 || idx >= MODBUS_MAX_POLL)
+    {
+        return;
+    }
+    pthread_mutex_lock(&g_snap_mtx);
+    g_snap[idx].online = 0;
+    pthread_mutex_unlock(&g_snap_mtx);
+}
 
 /* ══════════════════════════════════════════════════════════════
  *  纯函数
@@ -373,20 +452,11 @@ static void check_alarms(int idx, const ModbusPoll *p, const float *vals, int va
     int fi = 0;
     for (const ModbusField *f = p->fields; f->label != NULL && fi < val_count; f++, fi++)
     {
-        int over = 0;
-        float limit = 0.0f;
         // hi == 0 / lo == 0 表示该方向不判 —— 0 是很常见的正常值，
-        // 拿它当「不判」的哨兵意味着没法设「大于 0 就报警」，这是个已知取舍
-        if (f->hi != 0.0f && vals[fi] > f->hi)
-        {
-            over = 1;
-            limit = f->hi;
-        }
-        else if (f->lo != 0.0f && vals[fi] < f->lo)
-        {
-            over = 1;
-            limit = f->lo;
-        }
+        // 拿它当「不判」的哨兵意味着没法设「大于 0 就报警」，这是个已知取舍。
+        // 判定抽到 field_over()，与快照共用同一套逻辑，防止两处阈值漂移
+        float limit = 0.0f;
+        int over = field_over(f, vals[fi], &limit);
 
         // 缓冲上限和 send_up 的检查对齐（MODBUS_MSG_MAX），这样下面的
         // 「n 超了就丢弃」等价于「send_up 会拒绝的都不发」，两者不会打架
@@ -589,6 +659,8 @@ static void handle_response(int total)
         {
             send_up(p->slave, (unsigned char)g_cur, text, n);
             check_alarms(g_cur, p, vals, MODBUS_MAX_FIELD);
+            /* 快照更新放在解码成功之后：融合判断读到的必须是"有效的一次采集" */
+            snapshot_update(g_cur, p, vals);
         }
     }
 
@@ -702,6 +774,7 @@ void app_modbus_onIdle(Device *device)
         if (!g_offline[g_cur])
         {
             g_offline[g_cur] = 1;
+            snapshot_setOffline(g_cur); /* 快照保留最后一次的值，只把 online 置 0 */
             log_error("从站 %d 连续 %d 次无响应，判定离线",
                       g_polls[g_cur].slave, MODBUS_RETRY_MAX + 1);
         }
@@ -764,12 +837,43 @@ void app_modbus_reset(void)
     memset(g_alarm, 0, sizeof(g_alarm));
     memset(g_offline, 0, sizeof(g_offline));
 
+    /* 快照是跨线程读的，清空也要在锁里做 */
+    pthread_mutex_lock(&g_snap_mtx);
+    memset(g_snap, 0, sizeof(g_snap));
+    pthread_mutex_unlock(&g_snap_mtx);
+
     long now = g_now_ms();
     for (int i = 0; i < MODBUS_MAX_POLL; i++)
     {
         // 首轮不在 t=0 就发，而是等满一个周期 —— 否则调度计数会多出一次
         g_due[i] = (i < g_poll_count) ? now + (long)g_polls[i].period_ms : 0;
     }
+}
+
+/* ══════════════════════════════════════════════════════════════
+ *  采集快照的对外 API（阶段 4：融合判断读它）
+ * ══════════════════════════════════════════════════════════════ */
+
+int app_modbus_getPollCount(void)
+{
+    /*
+     * g_polls / g_poll_count 只在 init（或测试的 setPolls）里赋值，
+     * 那都发生在读线程启动之前 —— 之后只读，所以这里不加锁是安全的。
+     */
+    return g_poll_count;
+}
+
+int app_modbus_getSnapshot(int idx, ModbusPollSnap *out)
+{
+    if (out == NULL || idx < 0 || idx >= MODBUS_MAX_POLL)
+    {
+        return -1;
+    }
+    pthread_mutex_lock(&g_snap_mtx);
+    *out = g_snap[idx];
+    pthread_mutex_unlock(&g_snap_mtx);
+    /* 内容可能是空的（n == 0 / updated_ms == 0）：新鲜度由调用方判，见头文件 */
+    return 0;
 }
 
 /** 校验一条轮询记录，顺带数出字段总寄存器数 */
