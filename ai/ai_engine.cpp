@@ -203,6 +203,7 @@ struct AiEngine
     rknn_tensor_attr      out_attr[3]{};
     const char           *labels[OBJ_CLASS_NUM];
     int                   label_count = 0;
+    unsigned int          model_hash = 0; /* 模型字节的 FNV-1a，用于云端归因 */
     char                  err[256];
 
     /* 析构顺序：先放掉 NPU 句柄，再还模型内存，最后释放标签。
@@ -314,6 +315,24 @@ AiEngine *ai_engine_load(const char *model_path, const char *labels_path,
         return fail(e, errbuf, errlen);
     }
     fclose(fp);
+
+    /*
+     * 模型内容哈希（FNV-1a 32 位）—— 这里算是最便宜的时机：
+     * 字节已经在内存里、只算一次、7.6MB 大约十几毫秒。
+     *
+     * 为什么要它：阶段 5 的模型 OTA 换掉模型后，云端收到的结论必须能**归因**
+     * 到具体哪个模型（否则"换了模型之后行为变了"这件事无法从数据上看出来）。
+     * 文件名会重复、内容不会 —— 所以用内容哈希，而不是版本字符串。
+     */
+    {
+        unsigned int h = 2166136261u;
+        for (long i = 0; i < sz; i++)
+        {
+            h ^= (unsigned char)e->model[i];
+            h *= 16777619u;
+        }
+        e->model_hash = h;
+    }
 
     /* ── 初始化 ── */
     if (rknn_init(&e->ctx, e->model, (size_t)sz, 0, NULL) < 0)
@@ -464,6 +483,16 @@ const char *ai_engine_className(const AiEngine *e, int cls)
         return e->labels[cls];
     }
     return "?";
+}
+
+unsigned int ai_engine_modelHash(const AiEngine *e)
+{
+    return (e != NULL) ? e->model_hash : 0;
+}
+
+int ai_engine_labelCount(const AiEngine *e)
+{
+    return (e != NULL) ? e->label_count : 0;
 }
 
 const char *ai_engine_lastError(const AiEngine *e)

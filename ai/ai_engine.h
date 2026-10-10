@@ -80,6 +80,20 @@ void ai_engine_mapToSource(const AiDet *d, const AiLetterbox *lb,
 /** 类别名。越界或没加载标签时返回 "?" */
 const char *ai_engine_className(const AiEngine *e, int cls);
 
+/**
+ * 模型字节的 FNV-1a 32 位哈希（加载时算一次）。
+ *
+ * 用途：**云端归因** —— 阶段 5 换模型后，结论里带的这个哈希能回答
+ * "这条数据是哪个模型产出的"。用内容哈希而不是文件名/版本号：
+ * 文件名会重复、内容不会。
+ *
+ * @return 8 位十六进制形式见 ai_main；本函数返回原始 32 位值（0 = 无效句柄）
+ */
+unsigned int ai_engine_modelHash(const AiEngine *e);
+
+/** 标签数（= 模型输出类别数）。HELLO 里报给 app/云端做归因。0 = 无效句柄 */
+int ai_engine_labelCount(const AiEngine *e);
+
 const char *ai_engine_lastError(const AiEngine *e);
 
 #if defined(__cplusplus)

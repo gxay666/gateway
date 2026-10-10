@@ -22,7 +22,7 @@ daemon_runner:= daemon/daemon_runner.c daemon/daemon_runner.h
 # 所以它的单测在 PC 上就能编能跑，不需要板子和摄像头。
 # ai_capture.cpp 依赖 libjpeg + V4L2；ai_engine.cpp 依赖 librknnrt。
 CXX      := g++
-ai_src   := ai/ai_main.cpp ai/ai_capture.cpp ai/ai_letterbox.cpp ai/ai_engine.cpp
+ai_src   := ai/ai_main.cpp ai/ai_capture.cpp ai/ai_letterbox.cpp ai/ai_engine.cpp ai/ai_link.cpp
 ai_hdr   := ai/ai_capture.h ai/ai_engine.h
 # ⚠️ -O2 是**有意和 gateway 的 -g -O0 不同**的：letterbox 和后处理是纯计算循环，
 #    -O0 下慢 2~5 倍（实测 letterbox 23ms → 0.93ms 里有一半是这个原因）。
@@ -268,6 +268,14 @@ gateway-ai: $(ai_src) $(ai_hdr) $(ai_log_o) makefile
 	$(CXX) $(AI_FLAGS) $(AI_INC) $(filter %.cpp,$^) $(ai_log_o) -o $@ \
 	       $(IPATHS) $(AI_LIBS) $(AI_LIBPATH)
 
+# ── 结论通道客户端单测（阶段 4）────────────────────────────────
+# 自带一个假 app（Unix socket 监听端），不需要板子、摄像头、rknn。
+# **刻意不加 - 前缀**：失败要让 make 直接报错。
+ai_link_test: Test/ai_link_test.cpp ai/ai_link.cpp ai/ai_link.h $(ai_log_o) makefile
+	$(CXX) $(AI_FLAGS) $(filter %.cpp,$^) $(ai_log_o) -o $@ $(IPATHS) -lpthread
+	./$@
+	-rm $@
+
 gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
 	@test -d $(CROSS_ROOT) || { \
 	  echo "✗ 找不到 sysroot: $(CROSS_ROOT)"; \
@@ -287,7 +295,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
         app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test daemon_sub_process_test
+        ai_letterbox_test daemon_sub_process_test ai_link_test
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
