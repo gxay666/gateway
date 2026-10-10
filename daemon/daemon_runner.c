@@ -70,12 +70,18 @@ int daemon_runner_start()
     // 注册终止信号处理函数
     signal(SIGTERM, stop_handler);
     // 初始化子进程
-    // 前两个是同一个 gateway 二进制的不同子命令
-    sub_processes[0] = daemon_sub_process_init(EXE_NAME, "app");
-    sub_processes[1] = daemon_sub_process_init(EXE_NAME, "update");
-    // 第三个是**独立的可执行文件**（视觉推理），没有子命令参数。
-    // 它不存在时 checkStart 会跳过，不会累加失败次数 —— 见那边的注释。
-    sub_processes[2] = daemon_sub_process_init(AI_EXE_NAME, NULL);
+    //
+    // 第三个参数是**反复失败时要不要重启整机**。
+    // · app    = 1：它是核心功能（Modbus 采集 + 上行）。它起不来 = 网关是死的，
+    //          这时候重启是合理的最后手段。
+    // · update = 1：保持原有行为（它是 OTA 检查，本就是可选功能，
+    //          按新标准它其实也该是不重启的 —— 但那是既有决策，不在本次改动范围）。
+    // · ai     = 0：**可选子系统**。模型没部署、librknnrt.so 不在，这类问题
+    //          重启一万次也不会好，却会把 Modbus 主链路一起拖死。
+    //          （实测：它找不到模型时非零退出，22 秒就能把板子送进重启循环。）
+    sub_processes[0] = daemon_sub_process_init(EXE_NAME, "app", 1);
+    sub_processes[1] = daemon_sub_process_init(EXE_NAME, "update", 1);
+    sub_processes[2] = daemon_sub_process_init(AI_EXE_NAME, NULL, 0);
     // 每隔 2 秒检查并启动子进程
     while (is_running)
     {

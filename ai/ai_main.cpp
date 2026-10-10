@@ -49,13 +49,23 @@ extern "C"
 
 /* 模型放**独立目录**，不要和 OTA 的 /root/gateway.update 混在一起 ——
  * Init/S99gateway:8-16 是**无条件**的：只要 .update 存在就 mv 成 /usr/bin/gateway。
- * 模型文件下到同一个路径，下次开机它就被装成网关二进制了。（方案 §七） */
+ * 模型文件下到同一个路径，下次开机它就被装成网关二进制了。（方案 §七）
+ *
+ * ⚠️ 这三个路径用 `#if !defined` 包着，可以用 -D 覆盖 ——
+ *    和 DEVICE_FILE / ADDRESS 一个思路，为了**不用 root 就能做端到端验证**
+ *    （默认路径要写 /root，且模型得部署到位）。 */
+#if !defined(AI_MODEL_DEFAULT)
 #define AI_MODEL_DEFAULT  "/root/models/yolov5s-640-640_rk3566.rknn"
+#endif
+#if !defined(AI_LABELS_DEFAULT)
 #define AI_LABELS_DEFAULT "/root/models/coco_80_labels_list.txt"
+#endif
 
 /* 用 by-path 不用 /dev/videoN —— 拔插后 videoN 会变，by-path 不变 */
+#if !defined(AI_DEVICE_DEFAULT)
 #define AI_DEVICE_DEFAULT \
     "/dev/v4l/by-path/platform-xhci-hcd.4.auto-usb-0:1:1.0-video-index0"
+#endif
 
 /* 设备丢失后的退避：1s 起，翻倍到 30s 封顶 */
 #define AI_BACKOFF_MIN_MS  1000
@@ -221,14 +231,49 @@ int main(int argc, char **argv)
 
     log_info("视觉推理进程启动");
 
-    /* ── 加载模型 ──
-     * 这一步失败**直接非零退出**，不退避重试：模型不对，重试一万次也不对。
-     * 守护进程会把它算作异常退出 —— 那是正确的，这种情况就该被人看到。 */
-    AiEngine *eng = ai_engine_load(model_path, labels_path);
-    if (eng == NULL)
+    /* ═══════════ 加载模型：失败**退避重试，绝不退出** ═══════════
+     *
+     * ⚠️⚠️ 这里**不能**一失败就非零退出。这是实测踩出来的：
+     *
+     *   第一版写成「模型加载失败 → return 1」。在守护进程下跑，
+     *   它每 2 秒被重新拉起一次、每次立刻非零退出 ——
+     *   守护进程的熔断计数涨到 11 就 **reboot()**，
+     *   也就是说「模型文件没部署」能在 **22 秒内把整机送进重启循环**。
+     *
+     *   （守护进程那边也加了「可选子系统不重启整机」的保护，见
+     *     daemon_sub_process.h 的 reboot_on_failure。两道防线都要有：
+     *     那道防线管不到 execve 失败——比如 librknnrt.so 不在——
+     *     而这道管得到。）
+     *
+     * 两个理由说明「重试」才是对的语义，不只是为了躲熔断：
+     *
+     *   1. 「模型没部署 / 路径写错」是**部署问题，不是系统卡死**。
+     *      reboot 一万次也不会好，却会把 Modbus 采集主链路一起拖死 ——
+     *      那是这个网关存在的理由。
+     *   2. **阶段 5 的模型 OTA 会短暂地移除/改名模型文件**
+     *      （下到 .part、校验、再 rename）。如果这时进程退出，
+     *      **每次模型更新都会引发一次重启循环**。
+     *      退避重试的语义正好是 OTA 需要的：文件一到位，它自己就起来了。
+     */
+    AiEngine *eng = NULL;
     {
-        log_fatal("加载模型失败：%s", model_path);
-        return 1;
+        int mback_ms = AI_BACKOFF_MIN_MS;
+        while (g_running && eng == NULL)
+        {
+            char why[256];
+            eng = ai_engine_load(model_path, labels_path, why, sizeof(why));
+            if (eng == NULL)
+            {
+                log_error("加载模型失败（%d ms 后重试）：%s", mback_ms, why);
+                sleep_ms(mback_ms);
+                mback_ms = (mback_ms * 2 > AI_BACKOFF_MAX_MS)
+                           ? AI_BACKOFF_MAX_MS : mback_ms * 2;
+            }
+        }
+        if (eng == NULL)
+        {
+            return 0;   /* 只可能是收到 SIGTERM，正常退出 */
+        }
     }
     log_info("模型已加载：%s", model_path);
 

@@ -250,10 +250,36 @@ static int load_labels(const char *path, const char **out, int max)
     return n;
 }
 
-AiEngine *ai_engine_load(const char *model_path, const char *labels_path)
+/**
+ * 失败收尾：把 e->err 带出去，释放句柄，返回 NULL。
+ *
+ * 所有失败路径都走它 —— 本模块不依赖 log，日志由调用方打；
+ * 忘了带原因的话调用方只能看到「加载失败」四个字，
+ * 而那恰好是最需要知道细节的时候（模型没部署？版本对不上？形状不符？）。
+ */
+static AiEngine *fail(AiEngine *e, char *errbuf, size_t errlen)
 {
+    if (errbuf != NULL && errlen > 0)
+    {
+        snprintf(errbuf, errlen, "%s", e->err);   /* 先带走原因，再释放 */
+    }
+    delete e;
+    return NULL;
+}
+
+AiEngine *ai_engine_load(const char *model_path, const char *labels_path,
+                         char *errbuf, size_t errlen)
+{
+    if (errbuf != NULL && errlen > 0)
+    {
+        errbuf[0] = '\0';
+    }
     if (model_path == NULL)
     {
+        if (errbuf != NULL && errlen > 0)
+        {
+            snprintf(errbuf, errlen, "模型路径为空");
+        }
         return NULL;
     }
 
@@ -269,8 +295,7 @@ AiEngine *ai_engine_load(const char *model_path, const char *labels_path)
     {
         snprintf(e->err, sizeof(e->err), "打不开模型 %s: %s",
                  model_path, strerror(errno));
-        delete e;
-        return NULL;
+        return fail(e, errbuf, errlen);
     }
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
@@ -279,16 +304,14 @@ AiEngine *ai_engine_load(const char *model_path, const char *labels_path)
     {
         snprintf(e->err, sizeof(e->err), "模型文件是空的: %s", model_path);
         fclose(fp);
-        delete e;
-        return NULL;
+        return fail(e, errbuf, errlen);
     }
     e->model = (int8_t *)malloc((size_t)sz);
     if (e->model == NULL || fread(e->model, 1, (size_t)sz, fp) != (size_t)sz)
     {
         snprintf(e->err, sizeof(e->err), "读模型失败: %s", model_path);
         fclose(fp);
-        delete e;
-        return NULL;
+        return fail(e, errbuf, errlen);
     }
     fclose(fp);
 
@@ -297,8 +320,7 @@ AiEngine *ai_engine_load(const char *model_path, const char *labels_path)
     {
         snprintf(e->err, sizeof(e->err),
                  "rknn_init 失败 —— 板端 librknnrt 版本和转换用的 toolkit 对不上？");
-        delete e;
-        return NULL;
+        return fail(e, errbuf, errlen);
     }
 
     if (rknn_query(e->ctx, RKNN_QUERY_IN_OUT_NUM, &e->io_num, sizeof(e->io_num)) < 0 ||
@@ -307,8 +329,7 @@ AiEngine *ai_engine_load(const char *model_path, const char *labels_path)
         snprintf(e->err, sizeof(e->err),
                  "模型输入输出数不符（%d in / %d out，要 1/3）",
                  (int)e->io_num.n_input, (int)e->io_num.n_output);
-        delete e;
-        return NULL;
+        return fail(e, errbuf, errlen);
     }
 
     /* ⚠️ 输入尺寸必须和编译期常量对得上 —— 否则就是往 NPU 里塞错大小的缓冲。
@@ -319,8 +340,7 @@ AiEngine *ai_engine_load(const char *model_path, const char *labels_path)
     if (rknn_query(e->ctx, RKNN_QUERY_INPUT_ATTR, &in_attr, sizeof(in_attr)) < 0)
     {
         snprintf(e->err, sizeof(e->err), "查询输入属性失败");
-        delete e;
-        return NULL;
+        return fail(e, errbuf, errlen);
     }
     if (in_attr.n_dims != 4 || (int)in_attr.dims[1] != AI_MODEL_H ||
         (int)in_attr.dims[2] != AI_MODEL_W || (int)in_attr.dims[3] != 3)
@@ -330,8 +350,7 @@ AiEngine *ai_engine_load(const char *model_path, const char *labels_path)
                  "换模型后要同步改 ai_capture.h 里的 AI_MODEL_W/H",
                  in_attr.dims[0], in_attr.dims[1], in_attr.dims[2], in_attr.dims[3],
                  AI_MODEL_W, AI_MODEL_H);
-        delete e;
-        return NULL;
+        return fail(e, errbuf, errlen);
     }
 
     /* zp/scale **动态读、不写死** —— 换模型就变，写死了换个模型就静默出错 */
@@ -343,8 +362,7 @@ AiEngine *ai_engine_load(const char *model_path, const char *labels_path)
                        sizeof(e->out_attr[i])) < 0)
         {
             snprintf(e->err, sizeof(e->err), "查询输出 %u 属性失败", i);
-            delete e;
-            return NULL;
+            return fail(e, errbuf, errlen);
         }
     }
 

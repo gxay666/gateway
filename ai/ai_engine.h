@@ -18,6 +18,7 @@
 #define __AI_ENGINE_H
 
 #include <stdint.h>
+#include <stddef.h>       /* size_t */
 
 #include "ai_capture.h"   /* 用 AI_MODEL_W / AI_MODEL_H / AiLetterbox */
 
@@ -40,12 +41,19 @@ typedef struct AiEngine AiEngine;
 
 /**
  * 加载模型 + 标签。
+ *
  * @param model_path   .rknn 文件路径
  * @param labels_path  标签文件，可为 NULL（类别显示为编号）
- * @return 句柄；失败返回 NULL，原因用 ai_engine_lastError() 取。
- *         ⚠️ **失败是致命的**，不要退避重试 —— 模型不对，重试一万次也不对。
+ * @param errbuf       失败时写入可读原因；可为 NULL
+ * @param errlen       errbuf 的长度
+ * @return 句柄；失败返回 NULL。
+ *
+ * ⚠️ **失败不代表该退出进程** —— 调用方应当**退避重试**而不是非零退出。
+ *    原因见 ai_main.cpp 里加载模型那段的长注释：
+ *    「模型没部署」是配置问题，重启修不好；而且模型 OTA 会短暂移除模型文件。
  */
-AiEngine *ai_engine_load(const char *model_path, const char *labels_path);
+AiEngine *ai_engine_load(const char *model_path, const char *labels_path,
+                         char *errbuf, size_t errlen);
 
 /** 释放句柄：rknn_destroy → 还模型内存 → 释放标签。传 NULL 安全。 */
 void ai_engine_free(AiEngine *e);

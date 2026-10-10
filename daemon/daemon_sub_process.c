@@ -21,13 +21,15 @@ static double now_ms(void)
 /**
  * 初始化子进程
  */
-SubProcess *daemon_sub_process_init(const char *exe_path, const char *cmd_param)
+SubProcess *daemon_sub_process_init(const char *exe_path, const char *cmd_param,
+                                    int reboot_on_failure)
 {
     SubProcess *sub_process = malloc(sizeof(SubProcess));
     sub_process->exe_path = exe_path;
     sub_process->cmd_param = cmd_param;
     sub_process->pid = -1;
     sub_process->fail_count = 0;
+    sub_process->reboot_on_failure = reboot_on_failure;
     return sub_process;
 }
 
@@ -51,8 +53,33 @@ int daemon_sub_process_checkStart(SubProcess *sub_process)
         sub_process->fail_count++;
         if (sub_process->fail_count > MAX_FAIL_COUNT)
         {
-            log_error("子进程异常退出次数太多，重启系统");
-            reboot(RB_AUTOBOOT);
+            if (sub_process->reboot_on_failure)
+            {
+                log_error("主程序 %s 异常退出次数太多，重启系统", sub_process->exe_path);
+                reboot(RB_AUTOBOOT);
+            }
+            /*
+             * ⚠️ 可选子系统（视觉推理）不重启整机 —— 只记日志。
+             *
+             * 理由见头文件里 reboot_on_failure 的注释：重启修不好「配置没做对」，
+             * 却会把 Modbus 采集主链路一起拖死。这类问题该被看到、被告警，
+             * 而不是把整机重启掉。
+             *
+             * 日志限流 60 秒一次 —— 每 2 秒刷一行会把日志淹掉，
+             * 真正有用的信息反而被埋了。
+             */
+            else
+            {
+                static double last_err_ms = 0;
+                double now = now_ms();
+                if (now - last_err_ms > 60000.0)
+                {
+                    log_error("子进程 %s 已连续异常退出 %d 次，跳过重启（需要人工介入："
+                              "多半是模型/依赖没部署好）",
+                              sub_process->exe_path, sub_process->fail_count);
+                    last_err_ms = now;
+                }
+            }
         }
     }
 
