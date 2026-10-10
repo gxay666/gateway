@@ -53,8 +53,19 @@ int app_runner_run()
     signal(SIGINT, runner_exit);  // ctrl+c
     // 日志上锁（必须在起线程之前）
     log_set_lock(log_lock_cb, &log_lock);
-    // 初始化设备, 初始化线程池和 mqtt
-    app_mqtt_init();
+    /*
+     * 初始化设备, 初始化线程池和 mqtt
+     *
+     * MQTT 失败**不再致命**：它现在只做「创建客户端 + 起后台连接线程」，
+     * 那一刻网络没就绪由后台线程退避重试。所以这里记一条 ERROR 但继续往下走 ——
+     * 串口采集才是主链路，不能因为上行不通就不采了。
+     * 返回值以前是直接丢掉的，丢掉的后果就是 2026-10-10 那次「开机全程离线
+     * 但日志里一句话都没有」。
+     */
+    if (app_mqtt_init() != 0)
+    {
+        log_error("MQTT 初始化失败：本次运行上行不可用（不影响串口采集）");
+    }
     app_pool_init(5);
     Device *device = app_device_init(DEVICE_FILE);
     if (device == NULL)
@@ -81,5 +92,11 @@ int app_runner_run()
     }
     // 释放资源
     app_device_destroy();
+    /*
+     * 主动关闭 MQTT：让 broker 立刻收到 DISCONNECT，而不是等 keepalive
+     * 超时才判定我们掉线（守护进程 SIGTERM 重启子进程时，这个差别是
+     * 上行数据里一个几十秒的盲区）。顺带把连接管理线程 join 掉。
+     */
+    app_mqtt_close();
     return 0;
 }

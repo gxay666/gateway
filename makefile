@@ -88,6 +88,18 @@ app_mqtt_test: Test/app_mqtt_test.c $(app_mqtt) $(log)
 	-$(CC) $^ -o $@ -I app -I Thirdparty -lpaho-mqtt3c
 	-./$@
 	-rm $@
+
+# ── MQTT 连接自愈回归测试（2026-10-10 那次「开机全程离线」）───────────────
+# 自带一个**最小 MQTT 3.1.1 假 broker**（本地回环、运行期绑端口），
+# 所以不需要 mosquitto、不需要板子、不需要网络。假 broker 能被控制生死：
+#   先绑定不监听（= 开机时 wlan0 还没就绪）→ 上线 → 掐断连接 → 再回来
+# 钉住三条**旧代码必然失败**的语义：
+#   ① 连不上时 init 仍返回 0   ② 网络后到能自动连上   ③ 断线重连并重新订阅
+# 同样刻意不加 - 前缀：失败要让 make 直接报错。
+app_mqtt_retry_test: Test/app_mqtt_retry_test.c $(app_mqtt) $(log) makefile
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -Iapp -lpaho-mqtt3c -lpthread
+	./$@
+	-rm $@
 app_pool_test: Test/app_pool_test.c $(app_pool) $(log)
 	-$(CC) $^ -o $@ -I app -I Thirdparty
 	-./$@
@@ -272,7 +284,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
 # 不列进来后果是——目录里恰好有同名文件时，make 会认为它已是最新、直接跳过。
 .PHONY: cross-compile clean-gateway \
         log_test cjson_test app_common_test app_message_test mqtt_test \
-        app_mqtt_test app_pool_test app_buffer_test app_device_test \
+        app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
         ai_letterbox_test daemon_sub_process_test
