@@ -210,6 +210,16 @@ void app_fusion_commit(FusionUpPolicy *pol, long now_ms);
 /** @brief 上行发送失败：不提交，FUSION_RETRY_MS 后重试同一条结论。 */
 void app_fusion_fail(FusionUpPolicy *pol, long now_ms);
 
+/**
+ * @brief 把策略恢复到"从未上报过"的状态 —— 下一次 step 必然返回 1（首条必发）。
+ *
+ * 用途：**MQTT 重连成功后补发**。断线期间状态变更是被丢弃的
+ * （app_mqtt_send 在未连接时丢弃是"最新状态优先"的正确行为），
+ * 但**结论类数据在重连后必须补一份**，否则云端不知道设备当前处于什么状态 ——
+ * 逐秒的 Modbus 数据可以不补，结论不补就是一段盲区。
+ */
+void app_fusion_reset(FusionUpPolicy *pol);
+
 /* ── 纯函数：供上层拼文本，也供单测 ── */
 
 /** 把类别集合拼成 "person:0.92,dog:0.31"（不含 model），返回写入长度 */

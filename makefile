@@ -10,6 +10,7 @@ app_device := app/app_device.h app/app_device.c
 app_uart := app/app_uart.h app/app_uart.c
 app_modbus := app/app_modbus.h app/app_modbus.c
 app_fusion := app/app_fusion.h app/app_fusion.c
+app_vision := app/app_vision.h app/app_vision.c
 ota_http:= OTA/ota_http.c OTA/ota_http.h
 ota_version:= OTA/ota_version.c OTA/ota_version.h
 
@@ -56,7 +57,7 @@ LLIBS := -lpaho-mqtt3c -lcurl -lcrypto -lpthread -lrt
 # （app_uart_test / app_device_pty_test），但不再进主二进制 —— 否则会出现
 # 「两个协议实现都被编进来，到底哪个在跑」这种没必要的困惑。
 OBJS := $(app_common) $(log) $(json) $(app_message) $(app_mqtt) $(app_buffer) \
-$(app_pool) $(app_device) $(app_modbus) $(app_fusion) $(app_serial) $(app_runner) \
+$(app_pool) $(app_device) $(app_modbus) $(app_fusion) $(app_vision) $(app_serial) $(app_runner) \
 $(ota_http) $(ota_version) $(daemon_sub_process) $(daemon_runner)
 
 SRCS := main.c $(OBJS)
@@ -296,7 +297,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
         app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test
+        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_vision_ipc_test
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
@@ -310,5 +311,17 @@ clean-gateway:
 # 刻意不加 - 前缀：失败要让 make 直接报错。
 app_fusion_test: Test/app_fusion_test.c app/app_fusion.c app/app_fusion.h $(log) makefile
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -Iapp
+	./$@
+	-rm $@
+
+# ── 视觉接入 + 融合判定的集成测试（阶段 4）───────────────────────
+# 假 ai（真实 Unix socket 通信）+ 桩上行/桩快照/注入时钟，
+# 不链接真实的 app_device/app_modbus/app_mqtt（那会拖进串口、线程池、网络）。
+# -DVISION_TICK_MS=20 把判定周期压到 20ms，整个用例集秒级跑完；
+# -DGATEWAY_VISION_SOCK 指到 /tmp，别去动 /run（那是板端部署路径）。
+app_vision_ipc_test: Test/app_vision_ipc_test.c $(app_vision) $(app_fusion) $(log) makefile
+	$(CC) $(CFLAGS) -DVISION_TICK_MS=20 \
+	      -DGATEWAY_VISION_SOCK='"/tmp/gwvision-test.sock"' \
+	      $(filter %.c,$^) -o $@ -IThirdparty -Iapp -lpthread
 	./$@
 	-rm $@

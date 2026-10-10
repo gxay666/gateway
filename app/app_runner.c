@@ -3,6 +3,7 @@
 #include "stdlib.h"
 #include "app_modbus.h"
 #include "app_pool.h"
+#include "app_vision.h"
 #include "app_mqtt.h"
 #include "log/log.h"
 #include "signal.h"
@@ -85,11 +86,29 @@ int app_runner_run()
         log_error("设备启动失败: %s", DEVICE_FILE);
         return -1;
     }
+    /*
+     * 视觉结论接入 + 融合判断（阶段 4）。
+     *
+     * 失败**只记日志**：串口采集是网关存在的理由，视觉/融合是加分项 ——
+     * socket 建不起来（比如 /run 不可写、路径被占）不该让整个 app 起不来。
+     * 而且这种情况下融合判断会按"视觉不可用"处理，仍然如实上报，
+     * 不会假装画面里没人（见 app_fusion 的 fail-safe）。
+     */
+    if (app_vision_start() != 0)
+    {
+        log_error("视觉/融合通道启动失败：只影响融合结论，串口采集照常");
+    }
     // 只要运行标识为真，一直运行着
     while (is_running)
     {
         sleep(1);
     }
+    /*
+     * ⚠️ 顺序：先停判定线程，再拆上行链路。
+     * 判定线程还在跑的时候把 up_buffer / mqtt client 拆掉就是 use-after-free
+     * （app_device_destroy 的注释里已经踩过一次同类顺序问题）。
+     */
+    app_vision_stop();
     // 释放资源
     app_device_destroy();
     /*

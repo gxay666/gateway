@@ -274,6 +274,14 @@ void app_fusion_fail(FusionUpPolicy *pol, long now_ms)
     pol->retry_at_ms = now_ms + FUSION_RETRY_MS;
 }
 
+void app_fusion_reset(FusionUpPolicy *pol)
+{
+    if (pol != NULL)
+    {
+        memset(pol, 0, sizeof(*pol));
+    }
+}
+
 int app_fusion_step(FusionUpPolicy *pol, const FusionInput *in, long now_ms,
                     char *out, int cap)
 {
