@@ -94,7 +94,7 @@ int app_pool_close()
     {
         pthread_cancel(threads[i]);
         pthread_join(threads[i], NULL);
-    } 
+    }
     free(threads);
     mq_close(mq);
     mq_unlink(MQ_NAME);
