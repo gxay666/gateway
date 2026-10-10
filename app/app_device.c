@@ -189,6 +189,25 @@ int app_device_sendUp(char *buf, int len)
     return app_pool_registerTask(send_task_func, device);
 }
 
+int app_device_sendUpFrame(unsigned char conn_type,
+                           const unsigned char *id, int id_len,
+                           const char *text, int text_len)
+{
+    /*
+     * 缓冲按单条消息上限开：组帧函数会自己判"装不下"并返回 -1，
+     * 这样"帧太长"在**组帧那一步**就被拦住，而不是等 app_buffer_write
+     * 静默丢掉（那条日志只说"写入失败"，看不出是长度问题）。
+     */
+    char frame[APP_BUFFER_MAX_MESSAGE];
+    int n = app_message_buildFrame(conn_type, id, id_len, text, text_len,
+                                   frame, (int)sizeof(frame));
+    if (n < 0)
+    {
+        return -1;
+    }
+    return app_device_sendUp(frame, n);
+}
+
 /**
  * @brief 打印读错误日志，按 READ_ERR_LOG_INTERVAL_MS 限流。
  *

@@ -132,3 +132,49 @@ int app_message_jsonToChars(char *json, char *chars_buff, int buff_len)
     // 返回字符数组中数据的长度
     return len;
 }
+
+int app_message_buildFrame(unsigned char conn_type,
+                           const unsigned char *id, int id_len,
+                           const char *text, int text_len,
+                           char *out, int out_cap)
+{
+    int total;
+
+    if (out == NULL || out_cap <= 0)
+    {
+        return -1;
+    }
+    /* 长度字段是单字节，超了就装不进去（不是"截断"能糊过去的事） */
+    if (id_len < 0 || id_len > APP_MSG_FIELD_MAX ||
+        text_len < 0 || text_len > APP_MSG_FIELD_MAX)
+    {
+        log_error("组帧失败：id_len=%d text_len=%d，单字节长度字段装不下", id_len, text_len);
+        return -1;
+    }
+    if ((id == NULL && id_len > 0) || (text == NULL && text_len > 0))
+    {
+        return -1;
+    }
+
+    total = 3 + id_len + text_len;
+    if (total > out_cap)
+    {
+        /* 调用方给足缓冲就行，不在这里截断 —— 截断出来的帧头长度字段
+           与实际内容不符，charsToJson 会直接判"长度不自洽"丢掉整帧 */
+        log_error("组帧失败：需要 %d 字节，缓冲只有 %d", total, out_cap);
+        return -1;
+    }
+
+    out[0] = (char)conn_type;
+    out[1] = (char)(unsigned char)id_len;
+    out[2] = (char)(unsigned char)text_len;
+    if (id_len > 0)
+    {
+        memcpy(out + 3, id, (size_t)id_len);
+    }
+    if (text_len > 0)
+    {
+        memcpy(out + 3 + id_len, text, (size_t)text_len);
+    }
+    return total;
+}

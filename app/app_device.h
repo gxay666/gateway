@@ -81,6 +81,19 @@ int app_device_writeFrame(char *data, int len);
  * @return 0:成功 -1:失败
  */
 int app_device_sendUp(char *buf, int len);
+
+/**
+ * 用「连接类型 + id + 文本」发一条上行（组帧 → app_device_sendUp）
+ *
+ * 给**非 Modbus 来源**的结论用：视觉结论（conn_type 4）、融合结论（5）。
+ * Modbus 自己的 send_up() 走的是另一条路（它要带 slave/记录下标），不动它。
+ *
+ * ⚠️ 整帧上限 APP_BUFFER_MAX_MESSAGE（255）—— app_buffer 的长度头是单字节。
+ * @return 0:成功 -1:失败（组帧失败或上行链路失败，帧被丢弃）
+ */
+int app_device_sendUpFrame(unsigned char conn_type,
+                           const unsigned char *id, int id_len,
+                           const char *text, int text_len);
 /**
  * 销毁设备
  */
