@@ -70,8 +70,12 @@ int daemon_runner_start()
     // 注册终止信号处理函数
     signal(SIGTERM, stop_handler);
     // 初始化子进程
-    sub_processes[0] = daemon_sub_process_init("app");
-    sub_processes[1] = daemon_sub_process_init("update");
+    // 前两个是同一个 gateway 二进制的不同子命令
+    sub_processes[0] = daemon_sub_process_init(EXE_NAME, "app");
+    sub_processes[1] = daemon_sub_process_init(EXE_NAME, "update");
+    // 第三个是**独立的可执行文件**（视觉推理），没有子命令参数。
+    // 它不存在时 checkStart 会跳过，不会累加失败次数 —— 见那边的注释。
+    sub_processes[2] = daemon_sub_process_init(AI_EXE_NAME, NULL);
     // 每隔 2 秒检查并启动子进程
     while (is_running)
     {

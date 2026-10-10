@@ -24,3 +24,9 @@ Test/io/love2.txt
 /gateway
 /gateway-aarch64
 /gateway-pc
+# 视觉推理进程（make gateway-ai / make gateway-ai-aarch64）
+# 注意 /gateway 不会匹配 /gateway-ai —— gitignore 是整名匹配，得单独写
+/gateway-ai
+/gateway-ai-aarch64
+# ai 目标的中间产物（make gateway-ai）
+/build/

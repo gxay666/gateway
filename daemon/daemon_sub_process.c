@@ -7,14 +7,24 @@
 #include <stdlib.h>
 #include <sys/reboot.h>
 #include <signal.h>
+#include <time.h>
 #include "log/log.h"
+
+/** 单调钟（毫秒）。守护进程不该依赖 app 层的 app_common，这里自己取一份。 */
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
+}
 
 /**
  * 初始化子进程
  */
-SubProcess *daemon_sub_process_init(char *cmd_param)
+SubProcess *daemon_sub_process_init(const char *exe_path, const char *cmd_param)
 {
     SubProcess *sub_process = malloc(sizeof(SubProcess));
+    sub_process->exe_path = exe_path;
     sub_process->cmd_param = cmd_param;
     sub_process->pid = -1;
     sub_process->fail_count = 0;
@@ -45,14 +55,42 @@ int daemon_sub_process_checkStart(SubProcess *sub_process)
             reboot(RB_AUTOBOOT);
         }
     }
+
+    /*
+     * ⚠️⚠️ 可执行文件不存在时，**绝不能**往下走 fork/exec。
+     *
+     * fork 出来的子进程 execve 失败会立刻以非零退出，主循环每 2 秒重试一次，
+     * 11 次之后就是 reboot() —— 也就是说「某个可选组件没装」会把整机
+     * 拖进**重启循环**，而且看门狗日志里只有一句「异常退出次数太多」，
+     * 根本指不到真正的原因。
+     *
+     * 所以这里先探一下：不存在就只记日志、**不累加 fail_count**。
+     * （日志限流 60 秒一次 —— 每 2 秒刷一行会把日志淹掉。）
+     */
+    if (access(sub_process->exe_path, X_OK) != 0)
+    {
+        static double last_warn_ms = 0;
+        double now = now_ms();
+        if (now - last_warn_ms > 60000.0)
+        {
+            log_warn("子进程 %s 不存在或不可执行，跳过（不会计入失败次数）",
+                     sub_process->exe_path);
+            last_warn_ms = now;
+        }
+        sub_process->pid = -1;
+        return -1;
+    }
+
     // 未启动过或未达到异常退出的阈值，则启动子进程
     sub_process->pid = fork();
     if (sub_process->pid == 0)
     {
-        // 子进程
-        char *argv[] = {EXE_NAME, sub_process->cmd_param, NULL};
-        execve(EXE_NAME, argv, NULL);
-        log_error("执行 %s 失败", sub_process->cmd_param);
+        // 子进程。cmd_param 为 NULL 时 argv 只有程序名本身 ——
+        // AI 进程是独立可执行文件，不需要子命令参数。
+        char *argv[3] = {(char *)sub_process->exe_path,
+                         (char *)sub_process->cmd_param, NULL};
+        execve(sub_process->exe_path, argv, NULL);
+        log_error("执行 %s 失败", sub_process->exe_path);
         _exit(EXIT_FAILURE);
     }
     return 0;

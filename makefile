@@ -16,7 +16,36 @@ app_serial:= app/app_serial.c app/app_serial.h
 app_runner:= app/app_runner.c app/app_runner.h
 daemon_sub_process:= daemon/daemon_sub_process.c daemon/daemon_sub_process.h
 daemon_runner:= daemon/daemon_runner.c daemon/daemon_runner.h
-IPATHS := -IThirdparty -Iapp -IOTA -Idaemon
+
+# ── 视觉支线（项目里第一段 C++）────────────────────────────────
+# 注意 ai_letterbox.cpp **刻意不依赖任何东西**（没有 libjpeg、没有 V4L2、没有 rknn），
+# 所以它的单测在 PC 上就能编能跑，不需要板子和摄像头。
+# ai_capture.cpp 依赖 libjpeg + V4L2；ai_engine.cpp 依赖 librknnrt。
+CXX      := g++
+ai_src   := ai/ai_main.cpp ai/ai_capture.cpp ai/ai_letterbox.cpp ai/ai_engine.cpp
+ai_hdr   := ai/ai_capture.h ai/ai_engine.h
+# ⚠️ -O2 是**有意和 gateway 的 -g -O0 不同**的：letterbox 和后处理是纯计算循环，
+#    -O0 下慢 2~5 倍（实测 letterbox 23ms → 0.93ms 里有一半是这个原因）。
+#    阶段 3a 的所有性能数字都是 -O2 测的，两套数字混用会在面试时被抓住。
+# -fno-exceptions -fno-rtti：嵌入式 C++ 的常规约束（方案 §五），
+#    意味着构造函数不能靠抛异常报错，全部用返回值。
+AI_FLAGS := -O2 -g -Wall -Wextra -fno-exceptions -fno-rtti
+AI_LIBS  := -ljpeg -lrknnrt -lm -lpthread
+
+# libjpeg 装在非标准路径时用这两个变量覆盖。
+# 典型场景：板子的 sudo 要密码，用 `apt-get download` + `dpkg-deb -x` 把
+# libjpeg-turbo8-dev 解到自己的目录（做法见 docs/note.md「阶段 3a」）——
+# 那时头文件和 libjpeg.so 都不在系统路径里：
+#
+#   make gateway-ai \
+#     AI_INC="-I$$HOME/jpeg-dev/usr/include -I$$HOME/jpeg-dev/usr/include/aarch64-linux-gnu" \
+#     AI_LIBPATH="-L$$HOME/jpeg-dev/usr/lib/aarch64-linux-gnu"
+#
+# 走 sudo apt install libjpeg-turbo8-dev 的话这两个留空即可。
+AI_INC     :=
+AI_LIBPATH :=
+
+IPATHS := -IThirdparty -Iapp -IOTA -Idaemon -Iai
 # -lpthread / -lrt：老 glibc（<2.34，如 Debian 11、Ubuntu 20.04）里 pthread 和
 # 消息队列是独立的库，不显式链接会报 undefined reference to pthread_create / mq_open。
 # 新 glibc 已合并进 libc，加上也无害。
@@ -122,6 +151,22 @@ app_modbus_test: Test/app_modbus_test.c $(app_modbus) $(app_serial) $(app_common
 	./$@
 	-rm $@
 
+# letterbox 的脱机单测 —— **不需要板子、不需要摄像头**，本机 PC 就能跑。
+# 取帧链路里唯一一段「纯数学」就是它，也是最容易写错而看不出来的地方：
+# 补边差一行、scale 差一点，检测框就整体偏，**但画面看着完全正常**。
+#
+# 这条经验项目里已经有过一次：阶段 1/2 的 cv2.resize(img,(640,640)) 因为
+# bus.jpg 本来就是 640×640 而从来没被验证过，直到阶段 3 接真摄像头才发现
+# 那一步是空转。所以纯逻辑要单独测，不能只靠端到端跑一遍。
+#
+# 和 app_uart_test 等一样**刻意不加 - 前缀**：用例失败要让 make 直接报错。
+# 这个目标只编 ai_letterbox.cpp —— 它刻意不依赖 libjpeg/V4L2/rknn，
+# 所以本机没有那些库也能跑。
+ai_letterbox_test: Test/ai_letterbox_test.cpp ai/ai_letterbox.cpp ai/ai_capture.h makefile
+	$(CXX) -O2 -g -Wall -Wextra -Iai -D_GNU_SOURCE $(filter %.cpp,$^) -o $@
+	./$@
+	-rm $@
+
 # 线程池边界与回归测试：重点钉住「残留消息队列里的野函数指针」——
 # 进程异常退出后队列留在内核里，里面的 Task 是上个进程镜像的地址，
 # 新进程取出来就是跳到野地址 → 崩溃 → daemon 重启 → 再崩 → 整机 reboot
@@ -161,6 +206,7 @@ gateway-pc: $(SRCS) makefile
 # 依赖：sudo apt install gcc-aarch64-linux-gnu
 #      sysroot-aarch64/（从板子上 rsync 下来的 /lib /usr/include /usr/lib）
 CROSS_CC    := aarch64-linux-gnu-gcc
+CROSS_CXX   := aarch64-linux-gnu-g++
 CROSS_ROOT  := $(CURDIR)/sysroot-aarch64
 CROSS_FLAGS := --sysroot=$(CROSS_ROOT) -g -O0 -Wall
 CROSS_LD    := -Wl,-rpath-link=$(CROSS_ROOT)/usr/lib/aarch64-linux-gnu \
@@ -174,15 +220,55 @@ cross-compile: $(SRCS)
 	$(CROSS_CC) $(CROSS_FLAGS) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
 	@file gateway-aarch64
 
+# ── 视觉推理进程（**独立可执行文件，不链进 gateway**）────────────────
+# 为什么单独一个二进制：方案里「AI 独立成进程」的理由是「librknnrt.so 缺失时
+# 不影响 app/ota/version 等子命令」。但如果做成同一个 /usr/bin/gateway 再加个
+# argv 分支，-lrknnrt 就是**链在一起**的 —— 动态依赖问题原样存在，
+# 只解决了崩溃 / OOM 隔离。独立文件之后，.so 缺失只影响本进程自己。
+#
+# ⚠️ 依赖 libjpeg 头文件 + librknnrt.so，所以：
+#    · 板子上原生编最省事（board 上两个都有 / 能装）
+#    · PC 上编要用 gateway-ai-aarch64，且需要 sysroot-aarch64/
+#
+# ⚠️ 注意 $(filter %.c %.cpp,$^) —— 只写 %.c 的话 .cpp 会被**静默丢掉**，
+#    然后报一堆 undefined reference，极容易往「头文件不对」上想。
+# ⚠️ Thirdparty/log/log.c 是 **C 代码，不能用 g++ 直接编**：
+#    C++ 不允许 void* → FILE* 的隐式转换（log.c:72,79），会直接编不过。
+#    所以单独用 $(CC) 编成 .o 再链 —— 这是项目里第一条 .o 规则，
+#    因为在此之前所有目标要么是纯 C、要么不掺第三方 C 源码。
+AI_BUILD  := build
+ai_log_o  := $(AI_BUILD)/ai_log.o
+
+$(ai_log_o): Thirdparty/log/log.c Thirdparty/log/log.h makefile
+	@mkdir -p $(AI_BUILD)
+	$(CC) -O2 -g -Wall -c $< -o $@ -IThirdparty
+
+gateway-ai: $(ai_src) $(ai_hdr) $(ai_log_o) makefile
+	$(CXX) $(AI_FLAGS) $(AI_INC) $(filter %.cpp,$^) $(ai_log_o) -o $@ \
+	       $(IPATHS) $(AI_LIBS) $(AI_LIBPATH)
+
+gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
+	@test -d $(CROSS_ROOT) || { \
+	  echo "✗ 找不到 sysroot: $(CROSS_ROOT)"; \
+	  echo "  先在板子上装好依赖，再从 PC 执行 rsync 拉取（见 docs/note.md）"; \
+	  exit 1; }
+	$(CROSS_CC) --sysroot=$(CROSS_ROOT) -O2 -g -Wall -c Thirdparty/log/log.c \
+	            -o $(AI_BUILD)/ai_log_aarch64.o -IThirdparty
+	$(CROSS_CXX) --sysroot=$(CROSS_ROOT) $(AI_FLAGS) $(AI_INC) \
+	             $(filter %.cpp,$^) $(AI_BUILD)/ai_log_aarch64.o -o $@ \
+	             $(IPATHS) $(AI_LIBS) $(CROSS_LD) $(AI_LIBPATH)
+	@file $@
+
 # 所有测试目标和构建目标都是伪目标：它们要么生成同名文件再删掉，要么压根不生成文件。
 # 不列进来后果是——目录里恰好有同名文件时，make 会认为它已是最新、直接跳过。
 .PHONY: cross-compile clean-gateway \
         log_test cjson_test app_common_test app_message_test mqtt_test \
         app_mqtt_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
-        app_pool_edge_test ota_http_test ota_version_test gateway_test
+        app_pool_edge_test ota_http_test ota_version_test gateway_test \
+        ai_letterbox_test
 clean-gateway:
-	rm -f gateway gateway-aarch64
+	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
 # gcc -I 选项用于指定包含文件（header files）的搜索路径
 # $^: 所有依赖

@@ -14,7 +14,15 @@
  * 不是 start-stop-daemon 写的 —— 后者记下的 pid 在 daemon() fork 之后就失效了。
  */
 #define PID_FILE "/var/run/gateway.pid"
-#define SUB_PROCESS_COUNT 2
+
+/*
+ * 被守护的子进程个数：app / update / ai
+ *
+ * ⚠️ 第三个（视觉推理）是一个**独立可执行文件**，不是 gateway 的子命令 ——
+ *    理由见 daemon_sub_process.h 里 AI_EXE_NAME 的注释。
+ * ⚠️ 它没装的时候守护进程会跳过（不累加失败次数），不会把整机拖进重启循环。
+ */
+#define SUB_PROCESS_COUNT 3
 /**
  * 守护进程的主程序
  * //1 程序后台化 daemon()
