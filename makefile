@@ -167,6 +167,15 @@ ai_letterbox_test: Test/ai_letterbox_test.cpp ai/ai_letterbox.cpp ai/ai_capture.
 	./$@
 	-rm $@
 
+# 守护进程子进程管理的单测 —— 重点钉住「可执行文件不存在」那条路径。
+# 保护失效的话，execve 失败会让主循环每 2 秒记一次失败，11 次后 reboot() ——
+# 一个可选组件没装就能把板子送进重启循环。不需要 root，本机就能跑。
+# 同样刻意不加 - 前缀。
+daemon_sub_process_test: Test/daemon_sub_process_test.c $(daemon_sub_process) $(log)
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -Idaemon
+	./$@
+	-rm $@
+
 # 线程池边界与回归测试：重点钉住「残留消息队列里的野函数指针」——
 # 进程异常退出后队列留在内核里，里面的 Task 是上个进程镜像的地址，
 # 新进程取出来就是跳到野地址 → 崩溃 → daemon 重启 → 再崩 → 整机 reboot
@@ -266,7 +275,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
         app_mqtt_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test
+        ai_letterbox_test daemon_sub_process_test
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
