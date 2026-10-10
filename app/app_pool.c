@@ -6,6 +6,7 @@
 #include <string.h>
 #include <errno.h>
 #include <pthread.h>
+#include <time.h>
 #include <sys/types.h>
 static char *MQ_NAME = "/app_pool_mq";
 static mqd_t mq;
@@ -105,5 +106,48 @@ int app_pool_registerTask(void *(*func)(void *), void *argv)
     Task task = {
         .func = func,
         .arg = argv};
-    return mq_send(mq, (char *)&task, sizeof(Task), 0);
+
+    /*
+     * 用 mq_timedsend 而不是 mq_send —— **队列满时不能让调用方无限等**。
+     *
+     * 调用方之一是 Modbus 读线程，它的响应超时（MODBUS_RESP_TIMEOUT_MS = 300ms）
+     * 就是按"这里最多阻塞 200ms"定出来的（见 app_modbus.h 的注释）。
+     * 而 worker 是会卡的：MQTT 重连线程持 mqtt_mtx 做 connect 最长
+     * MQTT_CONNECT_TIMEOUT（5 秒），5 个 worker 全等锁 + 队列 10 条排满，
+     * mq_send 就会把读线程一起拖住 —— 现场表现为"从站莫名超时、判离线"，
+     * 而真正的原因在网络侧，极难反查。
+     *
+     * 超时 = 丢这一帧 + 返回 -1。上行链路本来就按"可能失败"设计：
+     * check_alarms 发失败不提交边沿状态、下个轮询周期重试；
+     * 数据帧丢一条无所谓（下一秒就有新的，"最新值优先"）。
+     *
+     * ⚠️ mq_timedsend 要的是**绝对时刻**，不是相对时长。
+     */
+    struct timespec ts;
+    static unsigned long timeout_count = 0;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+    {
+        return mq_send(mq, (char *)&task, sizeof(Task), 0); /* 拿不到时钟就退回阻塞版 */
+    }
+    ts.tv_nsec += APP_POOL_SEND_TIMEOUT_MS * 1000L * 1000L;
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    if (mq_timedsend(mq, (char *)&task, sizeof(Task), 0, &ts) == -1)
+    {
+        if (errno == ETIMEDOUT)
+        {
+            /* 限流：队列满通常会持续（worker 卡住的那几秒），不能每条都记 */
+            unsigned long n = __atomic_add_fetch(&timeout_count, 1, __ATOMIC_RELAXED);
+            if (n == 1 || n % 100 == 0)
+            {
+                log_warn("线程池队列满，已丢弃 %lu 个任务（worker 卡在等锁/发送？）", n);
+            }
+        }
+        return -1;
+    }
+    return 0;
 }

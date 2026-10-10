@@ -1,5 +1,14 @@
 #if !defined(APP_POOL_H)
 #define APP_POOL_H
+
+/*
+ * 入队的最长等待（毫秒）。队列满时超时丢任务而不是无限阻塞 ——
+ * 调用方里有 Modbus 读线程，它的响应超时预算依赖这个上界。理由见 app_pool.c。
+ */
+#ifndef APP_POOL_SEND_TIMEOUT_MS
+#define APP_POOL_SEND_TIMEOUT_MS 200
+#endif
+
 // 任务结构体
 typedef struct
 {

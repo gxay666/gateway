@@ -12,8 +12,11 @@
  *
  * ⚠️ 线程约定（破坏它会静默产生竞态）：
  *    本模块全部状态由【读线程】独占 —— post_read 和 on_idle 都在读线程上跑，
- *    这就是本设计不需要任何内部锁的前提。任何从别的线程调 app_modbus_* 的
- *    代码都是在破坏这个前提。
+ *    这就是本设计不需要任何内部锁的前提。
+ *    **唯一的例外是 app_modbus_getSnapshot() / app_modbus_getPollCount()**：
+ *    前者自带锁、只做一份拷贝，供融合判断线程读"最近一次采集值"；
+ *    后者读的 g_poll_count 在 init 之后只读。其余任何从别的线程调
+ *    app_modbus_* 的代码都是在破坏这个前提。
  *
  * ⚠️ 串口参数（波特率/校验位/停止位）**故意不在这里定义**，归 app_serial.c 管。
  *    app_uart.c 里已写明项目原则：「两处都设会变成责任重叠，以后不知道该改哪边」。
@@ -28,7 +31,10 @@
  *  时序参数 —— 按现场总线情况调
  * ══════════════════════════════════════════════════════════════ */
 
-/** 响应超时（毫秒）。取 ≥300ms 是因为读线程可能被 mq_send 阻塞最长达 200ms */
+/** 响应超时（毫秒）。取 ≥300ms 是因为读线程可能被 mq_timedsend 阻塞最长达
+ *  APP_POOL_SEND_TIMEOUT_MS（200ms）—— 这个上界由 app_pool.c 保证，别去掉：
+ *  worker 会因等 mqtt_mtx 卡住（MQTT 重连线程持锁 connect 最长
+ *  MQTT_CONNECT_TIMEOUT = 5 秒），队列满时无限阻塞会把读线程一起拖住。 */
 #define MODBUS_RESP_TIMEOUT_MS 300
 /** 超时后的重试次数，连续用完就判从站离线 */
 #define MODBUS_RETRY_MAX 3
@@ -92,6 +98,35 @@ typedef struct
 } ModbusPoll;
 
 /* ══════════════════════════════════════════════════════════════
+ *  采集快照 —— 给融合判断用（阶段 4）
+ *
+ *  背景：解码后的值原本只存在于 handle_response() 的栈上，
+ *  拼成上行文本就没了。融合判断需要"最近一次的值是多少"，
+ *  所以留一份快照 —— 注意它是**最近一次成功解码**的拷贝，
+ *  不是实时值，也不保证每个周期都被刷新（从站可能离线）。
+ * ══════════════════════════════════════════════════════════════ */
+
+/** 快照超过这个时间没更新就视为失效（3 倍以上轮询周期，默认表是 1000ms/条） */
+#define MODBUS_STALE_MS 5000
+
+typedef struct
+{
+    const char *label; /* 指向编译期只读表，跨线程安全 */
+    float value;       /* **已乘过 scale** 的工程值，与上行文本一致 */
+    float lo, hi;      /* 阈值，与 check_alarms 同源 */
+    const char *unit;  /* 可为 NULL */
+    int over;          /* 是否越限（与 check_alarms 共用同一个判定函数） */
+} ModbusFieldSnap;
+
+typedef struct
+{
+    long updated_ms;  /* 最近一次成功解码的单调时刻；0 = 从未 */
+    int online;       /* 从站在线（与 g_offline 同源） */
+    int n;            /* 有效字段数，0 = 还没有数据 */
+    ModbusFieldSnap fields[MODBUS_MAX_FIELD];
+} ModbusPollSnap;
+
+/* ══════════════════════════════════════════════════════════════
  *  对外 API
  * ══════════════════════════════════════════════════════════════ */
 
@@ -100,6 +135,25 @@ typedef struct
  * @return 0:成功 -1:失败（轮询表非法）
  */
 int app_modbus_init(Device *device);
+
+/**
+ * 轮询表条数（init 之后只读，任何线程可调）
+ * @return 条数；未初始化返回 0
+ */
+int app_modbus_getPollCount(void);
+
+/**
+ * 取某条记录最近一次采集的快照 —— **拷贝语义，自带锁**。
+ *
+ * ⚠️ 这是本模块唯一允许跨线程调用的数据 API（详见文件头的线程约定）。
+ *    返回的内容可能"空"：n == 0 或 updated_ms == 0 表示还没有数据，
+ *    调用方要用 updated_ms 自己判新鲜度（见 MODBUS_STALE_MS）。
+ *
+ * @param idx 记录下标 [0, 条数)
+ * @param out 非空，输出快照
+ * @return 0 成功（内容可能为空）；-1 参数非法
+ */
+int app_modbus_getSnapshot(int idx, ModbusPollSnap *out);
 
 /** 清空协议状态（半包缓冲、重试计数、告警边沿） */
 void app_modbus_reset(void);
