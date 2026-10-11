@@ -13,6 +13,7 @@ app_fusion := app/app_fusion.h app/app_fusion.c
 app_vision := app/app_vision.h app/app_vision.c
 app_rules := app/app_rules.h app/app_rules.c
 model_store := OTA/model_store.h OTA/model_store.c
+model_ota := OTA/model_ota.h OTA/model_ota.c
 ota_http:= OTA/ota_http.c OTA/ota_http.h
 ota_version:= OTA/ota_version.c OTA/ota_version.h
 
@@ -326,7 +327,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
         app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub model_store_test
+        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub model_store_test model_ota_test
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
@@ -351,6 +352,17 @@ app_fusion_test: Test/app_fusion_test.c app/app_fusion.c app/app_fusion.h $(log)
 model_store_test: Test/model_store_test.c $(model_store) $(json) $(log) makefile
 	$(CC) $(CFLAGS) -DMODEL_STORE_DIR='"/tmp/gwmodel-test"' \
 	      $(filter %.c,$^) -o $@ -IThirdparty -Iapp -IOTA -lcrypto
+	./$@
+	-rm $@
+
+# ── 模型 OTA 下载侧的脱机单测（阶段 5）──────────────────────────
+# 自带假 HTTP 服务器（线程内），因为这里最该测的是"下载不顺利"：
+# 截断 / 404 / 超过大小上限。每条失败用例都要断言"当前生效模型一点没变"。
+# -DMODEL_OTA_HOSTS=127.0.0.1：用例的假服务器在本地，白名单要放行它。
+model_ota_test: Test/model_ota_test.c $(model_ota) $(model_store) $(json) $(log) makefile
+	$(CC) $(CFLAGS) -DMODEL_STORE_DIR='"/tmp/gwmodel-ota-test"' \
+	      -DMODEL_OTA_HOSTS='"127.0.0.1"' \
+	      $(filter %.c,$^) -o $@ -IThirdparty -IOTA -lcurl -lcrypto -lpthread
 	./$@
 	-rm $@
 

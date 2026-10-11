@@ -102,6 +102,17 @@ extern "C" {
 #define MODEL_CMD_ID_MAX 24
 #define MODEL_MAX_BYTES  (32LL * 1024LL * 1024LL) /* 单模型上限 32 MB（实测模型 7.6 MB） */
 
+/**
+ * 允许下载模型的 host 白名单（逗号分隔；空串 = 不限制）。
+ *
+ * ⚠️ MQTT 下行**没有鉴权**（沿用 4b 的已知限制）：能发布到该主题的人就能让板子
+ * 去下任意 URL —— 既可当跳板探测内网，也能把 SD 卡写满。
+ * sha256 必填 + 大小上限 + 磁盘预检 + host 白名单，四条一起才构成最低限度的约束。
+ */
+#ifndef MODEL_OTA_HOSTS
+#define MODEL_OTA_HOSTS "192.168.63.181"
+#endif
+
 /* ══════════════════════════════════════════════════════════════
  *  错误码 —— 进回执文本，**机器可读**（云端据此分流，不靠人看日志猜）
  * ══════════════════════════════════════════════════════════════ */
@@ -273,6 +284,25 @@ int model_store_rollback(ModelVerifyFn verify, int *err, char *detail, int dcap)
 
 /** 把候选标记为坏的（`candidate` → 传进来的后缀文件），免得反复重试 */
 int model_store_discardCandidate(const char *suffix);
+
+/**
+ * 写一份结果文件（`dl_result.json` 由 update 写 / `apply_result.json` 由 AI 写）。
+ *
+ * **这条通道是必需的**：没有它，「下载中断不损坏旧模型」这条验收标准在云端
+ * 根本观察不到 —— "旧模型还在"表现为"什么都没发生"，
+ * 而"什么都没发生"和"命令根本没到"长得一模一样。
+ *
+ * @param leaf   "dl_result.json" 或 "apply_result.json"
+ * @param res    downloaded / applied / failed / rolled_back / auto_rolled_back …
+ * @param err    失败时的错误码名（成功传 NULL）
+ * @param detail 人可读的详情（可 NULL）
+ */
+int model_result_write(const char *leaf, const char *cmd_id, const char *res,
+                       const char *err, const char *detail);
+
+/** 读结果文件并把三个字段拆出来。@return 0 成功；1 不存在；-1 失败 */
+int model_result_read(const char *leaf, char *cmd_id, int ccap, char *res, int rcap,
+                      char *err, int ecap);
 
 /** 缓刑期跑满：把 proven 置 1。@return 0 成功 */
 int model_store_markProven(void);

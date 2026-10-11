@@ -1023,3 +1023,81 @@ int model_store_markProven(void)
 {
     return model_ptr_write("proven", "1");
 }
+
+/* ══════════════════════════════════════════════════════════════
+ *  结果文件（dl_result / apply_result）
+ * ══════════════════════════════════════════════════════════════ */
+
+int model_result_write(const char *leaf, const char *cmd_id, const char *res,
+                       const char *err, const char *detail)
+{
+    char path[PATH_MAX];
+    char json[512];
+    int n;
+
+    if (leaf == NULL || res == NULL)
+    {
+        return -1;
+    }
+    if (model_store_path(path, (int)sizeof(path), leaf) != 0)
+    {
+        return -1;
+    }
+    n = snprintf(json, sizeof(json),
+                 "{\"cmd_id\":\"%s\",\"res\":\"%s\",\"err\":\"%s\",\"detail\":\"%.180s\"}",
+                 (cmd_id != NULL) ? cmd_id : "",
+                 res,
+                 (err != NULL) ? err : "",
+                 (detail != NULL) ? detail : "");
+    if (n <= 0 || n >= (int)sizeof(json))
+    {
+        return -1;
+    }
+    return model_write_atomic(path, json, n);
+}
+
+int model_result_read(const char *leaf, char *cmd_id, int ccap, char *res, int rcap,
+                      char *err, int ecap)
+{
+    char path[PATH_MAX];
+    char buf[512];
+    cJSON *root;
+    const cJSON *jc, *jr, *je;
+    int rc;
+
+    if (cmd_id != NULL && ccap > 0) { cmd_id[0] = '\0'; }
+    if (res != NULL && rcap > 0) { res[0] = '\0'; }
+    if (err != NULL && ecap > 0) { err[0] = '\0'; }
+
+    if (model_store_path(path, (int)sizeof(path), leaf) != 0)
+    {
+        return -1;
+    }
+    rc = read_text(path, buf, (int)sizeof(buf));
+    if (rc != 0)
+    {
+        return rc; /* 1 = 不存在 / -1 = 失败 */
+    }
+    root = cJSON_Parse(buf);
+    if (root == NULL)
+    {
+        return -1;
+    }
+    jc = cJSON_GetObjectItem(root, "cmd_id");
+    jr = cJSON_GetObjectItem(root, "res");
+    je = cJSON_GetObjectItem(root, "err");
+    if (jc != NULL && cJSON_IsString(jc) && cmd_id != NULL)
+    {
+        snprintf(cmd_id, (size_t)ccap, "%s", jc->valuestring);
+    }
+    if (jr != NULL && cJSON_IsString(jr) && res != NULL)
+    {
+        snprintf(res, (size_t)rcap, "%s", jr->valuestring);
+    }
+    if (je != NULL && cJSON_IsString(je) && err != NULL)
+    {
+        snprintf(err, (size_t)ecap, "%s", je->valuestring);
+    }
+    cJSON_Delete(root);
+    return 0;
+}
