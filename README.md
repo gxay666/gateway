@@ -28,6 +28,12 @@ RS-485 上的下游设备，把寄存器数据解码成带标签的文本发到 
 | 3 | **并发** —— 读串口 / 写串口 / 收 MQTT / 发 MQTT 四条路径节奏不同 | 线程池 + 读写分离的双缓冲，互不阻塞 |
 | 4 | **无人值守** —— 现场没人能敲命令重启 | daemon 守护进程保活，连续异常退出则重启整机 |
 | 5 | **远程升级** —— 设备装在现场，拿不到源码也 ssh 不进去 | OTA：版本比对 → 下载 → SHA1 校验 → 替换 → 重启，全自动 |
+| 6 | **判断** —— 把原始数据全上云，带宽和响应都不可接受 | 板端 NPU 跑视觉推理，**与串口数据在本地关联判断**，只把结论上云（图像一帧都不出板子） |
+
+> 第 6 条是这条支线的立足点：**只接摄像头是 AI 摄像机，只接串口是 DTU，
+> 两路都在本地关联判断才是边缘 AI 网关**。判据是"融合"不是"推理"——
+> 同一个 95°C，画面里有人是"有人作业（提示级）"，没人就是"散热故障（严重告警）"，
+> **只看温度分不出这两者**。
 
 ---
 
@@ -35,14 +41,26 @@ RS-485 上的下游设备，把寄存器数据解码成带标签的文本发到 
 
 ### 2.1 进程结构
 
-同一个可执行文件 `/usr/bin/gateway` 用不同启动参数切换角色，由守护进程统一拉起：
+主业务是个多角色可执行文件 `/usr/bin/gateway`；**视觉推理是独立的可执行文件
+`/usr/bin/gateway-ai`**（理由见下）——两者都由守护进程统一拉起：
 
 ```
-gateway daemon ──fork/exec──┬── gateway app      主业务：Modbus 轮询 ↔ MQTT
-   （守护进程）              └── gateway update   OTA 常驻：每 24 小时检查一次更新
-      │
-      └─ 子进程异常退出 → 立即拉起；累计 11 次 → reboot 整机
+gateway daemon ──fork/exec──┬── gateway app       主业务：Modbus 轮询 + 融合判断 + MQTT
+   （守护进程）              ├── gateway update    OTA 常驻：每 24 小时检查一次更新
+      │                      └── gateway-ai        视觉：V4L2 取帧 → NPU 推理 → 结论
+      │                                                 （独立文件，不共享任何动态库）
+      └─ 子进程异常退出 → 立即拉起；只有核心（app）累计 11 次才 reboot 整机
+
+gateway-sim-slave.service ── 模拟 Modbus 从站（PTY）
+   └─ /run/gateway-sim/ttyGW（演示/无硬件时替代真从站；开机自启，先于网关启动）
 ```
+
+**为什么 AI 必须独立成可执行文件**：`librknnrt.so` 缺失时不能影响 `app` ——
+如果做成同一个二进制加个 argv 分支，`-lrknnrt` 就是**链在一起**的，
+只隔离了崩溃、没隔离动态依赖。独立文件之后，NPU runtime 出问题最多是视觉没了。
+守护进程侧配套：**可选组件起不来不计入失败次数**，否则一个没装的模型能把板子拖进重启循环。
+
+---
 
 ### 2.2 数据流
 
@@ -74,6 +92,25 @@ gateway daemon ──fork/exec──┬── gateway app      主业务：Modbu
 
 上行与下行各有一条独立的缓冲区与线程池任务，串口读线程永不被网络 IO 阻塞 —— 这是弱网环境下不丢数据的关键。
 
+**视觉与融合路径**（与上面那条并行，两者只在"判定"这一步汇合）：
+
+```
+   gateway-ai（独立进程）                        gateway app（数据的拥有者）
+  ┌─────────────────────────┐                ┌──────────────────────────────────┐
+  │ V4L2 取帧（MJPG 640×480）│                │ 判定线程（200ms 一次 tick）        │
+  │   ↓ libjpeg 解码         │  /run/         │   ① 读 Modbus 采集快照（锁保护）   │
+  │   ↓ letterbox 补边       │  gateway-     │   ② 读视觉状态 + 新鲜度            │
+  │   ↓ RKNN 推理（NPU）     │  vision.sock  │   ③ 3×3 规则表判定                │
+  │   ↓ 4 帧去抖 → 边沿结论   │ ──边沿/心跳──▶ │   ④ 按需上行 conn_type 4 / 5       │
+  └─────────────────────────┘  Unix socket   └──────────────────────────────────┘
+        18 fps，全在板子上（27 MB/s 的原始帧一帧都不出板子）      几 十 字节/秒 上云
+```
+
+三条设计约束（都在注释里写了理由）：**判定只有一个执行者**（同一个线程读两个数据源，
+不存在"两个线程各自判定"导致的边沿撕裂）；**消息通道用 `SOCK_SEQPACKET`**（保留消息
+边界 + 对端死亡有 EOF 通知）；**上游误检不设防、但规则只认人员类别** ——
+花瓶、雨伞、自行车这些误检不会让系统报"有人在作业"。
+
 ### 2.3 模块划分
 
 | 目录 | 文件 | 职责 |
@@ -85,9 +122,15 @@ gateway daemon ──fork/exec──┬── gateway app      主业务：Modbu
 | | `app_serial.c` | termios 配置层：波特率、校验位、停止位、阻塞模式 |
 | | `app_buffer.c` | 线程安全双缓冲（读锁 / 写锁分离） |
 | | `app_pool.c` | 线程池 + 消息队列，把 IO 操作从读线程卸载到工作线程 |
-| | `app_mqtt.c` | MQTT 连接、发布、订阅与收报回调分发 |
-| | `app_message.c` | 消息编解码：定长头消息 ↔ JSON |
+| | `app_mqtt.c` | MQTT 连接、发布、订阅与收报回调分发（**连接自愈**：后台重连 + 退避 + 重订阅） |
+| | `app_vision.c` | 视觉结论接入：Unix socket 服务端 + **唯一的判定线程**（融合判断跑在这里）|
+| | `app_fusion.c` | 融合规则表、上报策略（边沿 + 低频心跳 + 失败重试）、上行文本格式（**零依赖纯逻辑，可脱机单测**）|
+| | `app_message.c` | 消息编解码：定长头消息 ↔ JSON；上行组帧 |
 | | `app_common.c` | 时间戳、十六进制字符串互转等工具 |
+| `ai/` | `ai_main.cpp` | 视觉进程入口：取帧循环、去抖、心跳（**独立可执行文件**）|
+| | `ai_capture.cpp` | V4L2 取帧 + libjpeg 解码 + letterbox（内部 C++ RAII 管 fd/mmap/解压对象，对外 `extern "C"`）|
+| | `ai_engine.cpp` | RKNN 封装：加载 `.rknn`、推理、后处理、**模型内容哈希**（云端归因用）|
+| | `ai_link.cpp` | 结论通道客户端：`SOCK_SEQPACKET` + 非阻塞发送 + `MSG_NOSIGNAL` + 退避重连 |
 | `OTA/` | `ota_http.c` | libcurl 封装：GET JSON、下载固件 |
 | | `ota_version.c` | 版本比对、SHA1 校验、`sync()` + `reboot()` |
 | `daemon/` | `daemon_runner.c` | 守护进程主流程：后台化、日志重定向、pid 文件、巡查循环 |
@@ -151,6 +194,27 @@ QoS 1（至少一次）。消息体为 JSON，二进制内容以十六进制字�
 ```json
 { "conn_type": 1, "id": "5858", "msg": "61626364" }
 ```
+
+`conn_type` 区分数据来源：`3` = Modbus 采集、**`4` = 视觉结论**、**`5` = 融合结论**。
+`id` 对 Modbus 是 `[从站地址][记录下标]`（告警帧下标为 `FE`），对视觉/融合是 `0000`。
+`msg` 是**文本再 hex 编码**，云端要 `bytes.fromhex(msg).decode()` 还原：
+
+```
+conn_type=3  id=0100   T=95.0,H=60.2                                  逐秒采集值
+conn_type=3  id=01FE   ALARM T=95.0>80.0                              Modbus 自己的告警边沿
+conn_type=4  id=0000   person:0.58,book:0.26 m=yolov5s-640-640_rk3566@6dd1f012   视觉结论
+conn_type=5  id=0000   FUS|sev=2|reason=heat_no_person|T=95.0|H=60.2|vis=ok|hb=0|rule=1|m=6dd1f012|seq=17
+                       └ 融合结论：sev 0/1/2 = 无/提示/严重，reason 是机器可读的原因码
+```
+
+**边沿触发，不是定频**：状态没变不发，另加 1 分钟心跳（`hb=1`）让云端分得清
+"一直如此"和"链路断了"。视觉结论只在**类别集合**变化时发（置信度抖动不算变化）——
+否则分数在阈值附近抖动时会产出每秒几十条"出现/消失"对，比定频还糟。
+
+每条结论都带 `m=<模型名>@<内容哈希>`：模型换成别的版本，云端数据能归因到具体模型 ——
+这是模型 OTA 唯一的意义所在。`vis=` 有三个值：`ok` / `nocam`（摄像头不可用）/
+`lost`（结论超时失联），**两者都不等于"画面里没人"**（安全侧：看不见时按"未知"处理，
+高温 + 未知 = 严重告警，而不是"无人 + 高温"）。
 
 ---
 
@@ -253,6 +317,36 @@ make cross-compile        # PC 上用 aarch64-linux-gnu-gcc 产出 gateway-aarch
 `sysroot-aarch64/`（从板子 `rsync` 回来的 `/lib`、`/usr/include`、`/usr/lib`）保证头文件与
 动态库版本和板子完全一致，避免"PC 上编得过、板子上跑不起来"。
 
+### 4.6 融合判断：3×3 规则表 + fail-safe
+
+两路输入各取三值，规则表第一匹配即结论（表用 C99 指定初始化器按下标写 ——
+"行的顺序和枚举一致"这种默契迟早出事，第一版就把"高温"判成了"正常"）：
+
+| 温度 \ 人 | 有人 | 无人 | **看不见** |
+|---|---|---|---|
+| **高温** | sev1 `heat_worker` 有人作业 | **sev2 `heat_no_person` 散热故障** | **sev2 `heat_vislost` 无法确认** |
+| 正常 | sev0 `ok` | sev0 `ok` | sev0 `vis_lost`（不伪造 clear）|
+| **无数据** | sev0 `nodata`（文本写 `T=n/a`） | 同左 | 同左 |
+
+两条刻意的取舍：**高温 + 视觉失效判严重告警**（看不见就不能断言"没人"，fail-safe）；
+**温度未知只判 sev0**（缺数据是可用性问题，不是安全性问题 —— 与上一条不同级）。
+
+配套的三条上报纪律，都是项目里踩过的坑：
+
+1. **去重键不含连续量**。键是 `sev|reason|vis|model`，温度/置信度只当文本装饰 ——
+   进了键就会"温度每跳 0.1 = 一次边沿"，边沿触发当场退化成定频上报（方案里明确反对的）。
+2. **发成功才提交**。上行失败时不提交边沿状态、5 秒后重试 —— 直接移植 Modbus
+   告警路径的教训（`check_alarms`），否则一次上行失败 = 这条边沿**永久消失**。
+3. **首条失败也要进静默期**。板端实测过：`inited` 只在成功时置位的话，第一条发不出去
+   就会每个 tick 重试一次（28 行/秒的日志洪水），还会把上行缓冲区塞满 ——
+   连 Modbus 数据帧都被顶掉，而那条是主链路。
+
+**已知失效模式（诚实记下）**：融合只认 `person` 类别，好处是挡住"花瓶/雨伞/自行车"
+这类误检；代价是**模型把真人误判成别的类别时，会直接变成 `sev=2` 的误报**
+（半出画、遮挡、逆光时确实会发生，实测抓到过 umbrella/suitcase/bicycle）。
+缓解方向：人形相关类别的联合判断、跨帧跟踪、或让视觉把"低置信度的非人员类别"
+也报上来，融合按"画面上有不明物体"降级处理。
+
 ---
 
 ## 5. 构建与运行
@@ -276,6 +370,16 @@ sudo apt install build-essential libpaho-mqtt-dev libcurl4-openssl-dev libssl-de
 ```bash
 make gateway              # 本机版（x86-64 自测 / 板子上原生编译）
 make cross-compile        # aarch64 版 → gateway-aarch64（PC 交叉编译，部署到板子）
+
+# 视觉进程（依赖 libjpeg + librknnrt，**在板子上原生编最省事**）
+make gateway-ai
+# 换模型/换摄像头后只要改这一个宏；设备路径同理（默认 /dev/ttyS3 走真 UART）
+make gateway-ai AI_MODEL_DEFAULT='"/root/models/xxx.rknn"'
+make gateway DEVICE_FILE=/run/gateway-sim/ttyGW     # 从站是模拟的（演示用）
+
+# 工具与测试（都不需要硬件，PC 上就能跑）
+make cloud_monitor        # 「云端视角」：订阅上行并把 hex 解回结论
+make app_modbus_test app_fusion_test app_vision_ipc_test ai_link_test …
 ```
 
 ### 5.3 运行模式
@@ -299,6 +403,23 @@ sudo systemctl start gateway
 # 方式二：复用 OTA 的替换路径（走一遍真实升级流程，需重启）
 scp gateway-aarch64 root@<板子IP>:/root/gateway.update
 ssh root@<板子IP> 'reboot'
+
+# 方式三：一条命令（网关 + 视觉进程 + 模拟从站，含备份与回滚说明）
+#   Init/deploy-stage4.sh —— 装二进制/单元、等模拟从站就绪、起服务、打印结果
+sudo bash ~/gw-deploy/deploy-stage4.sh
+```
+
+**从站是模拟的时候，它也得是个服务**：`gateway-sim-slave.service` 建一对 PTY 并
+常驻应答（温度按剧本循环，或写 `/run/gateway-sim/temp` 立刻覆盖）。这不是洁癖 ——
+网关开机拿不到数据时 `app` 会立刻退出，守护进程每 2 秒重试、**累计 11 次就 reboot 整机**，
+一个还没就绪的模拟从站能把板子送进重启循环。所以网关侧的 unit 加了 drop-in：
+`After=gateway-sim-slave.service` + `ExecStartPre` 等 PTY 出现。
+
+演示时温度随你控，不用改代码、不用重启：
+
+```bash
+echo 95 | sudo tee /run/gateway-sim/temp    # 高温 → 手伸镜头前 = heat_worker，拿开 = heat_no_person
+sudo rm /run/gateway-sim/temp               # 交回剧本循环（45s 常温 / 75s 高温）
 ```
 
 ### 5.5 开机自启
@@ -370,13 +491,19 @@ journalctl -u gateway -f            # 跟踪日志
 - **OTA 失败熔断未实现**：固件替换失败会导致「下载 → 重启 → 替换失败 → 再下载」的循环，
   且循环中设备几乎不可用。计划引入落盘的失败计数（`/root/gateway.ota_state`），连续失败 3 次即停止自动升级、等待人工介入。
 - **daemon 的失败计数不复位**：`fail_count` 是累计而非连续计数，长时间运行中偶发崩溃累计 11 次也会触发整机重启。
-- **日志级别传递不到子进程**：daemon 用 `execve` 拉起子进程，进程映像被完全替换，父进程设置的日志级别随之失效。
-  计划给子进程传一个 `quiet` 参数，由子进程自行配置。
 - **Modbus 只读**：只支持 `0x03` / `0x04` 读寄存器，写寄存器（`0x06` / `0x10`）在 `pre_write` 里显式拒绝。
   下行写是危险操作（写错地址可能改设备配置），按"只读 MVP"的范围暂不开放。
 - **轮询表是占位表**：`g_default_polls` 对应一台常见的 485 温湿度变送器，
-  **接真从站前必须按厂家手册核对**（地址、功能码、类型、倍率）。
+  **接真从站前必须按厂家手册核对**（地址、功能码、类型、倍率）。本项目从站一直是**模拟**的。
 - **单设备**：`Device` 目前是单个全局实例，接多路串口设备需要改造成数组/链表。
+- **融合规则还不能远程下发**（设计上预留了：规则表只依赖表，`decide()` 不依赖具体规则）。
+  要做的话先得改下行回调签名做 topic 分流 —— 现在 `recv_callback` 只拿得到 payload。
+- **模型还是 COCO 80 类通用模型**：仪表指示灯、指针读数这类"行业类别"它认不出来
+  （方案里那条"指示灯变红"的用例需要换/加模型）。
+- **上游误检会一比一变成误报**：融合只认 `person` 类别，好处挡住花瓶/雨伞/自行车这类误检，
+  代价是真人被误判成别的类别时会直接报 `sev=2`（半出画、遮挡、逆光时实测出现过）。
+- **成像质量直接决定置信度**：同一场景，失焦时 `person` 只有 0.27~0.36（贴着阈值抖），
+  合焦后 0.70~0.79。装歪/失焦不是"画质问题"，是**结论稳不稳**的问题。
 - **`app_bt.c` 与 `app_uart.c` 为历史 / 参考实现**：蓝牙接入方案已被通用串口取代；
   `AA 55` 透传分帧已退居参考实现（不进主二进制）。两者都保留作参考。
 
@@ -388,11 +515,15 @@ journalctl -u gateway -f            # 跟踪日志
 gateway/
 ├── main.c              # 入口：按 argv[1] 分发到 app / daemon / update / ota / version
 ├── makefile            # 构建：本机编译、交叉编译、单元测试目标
-├── app/                # 主业务模块（Modbus 主站、设备抽象、串口、缓冲、线程池、MQTT、编解码）
+├── app/                # 主业务：Modbus 主站、设备抽象、串口、缓冲、线程池、MQTT、
+│                       #          视觉接入（app_vision）、融合判断（app_fusion）
+├── ai/                 # 视觉进程（独立可执行文件）：V4L2 取帧、JPEG、RKNN 推理、
+│                       #          结论通道客户端（内部 C++，对外 extern "C"）
 ├── OTA/                # 在线升级（HTTP 下载 + 版本比对 + SHA1 校验）
-├── daemon/             # 守护进程（子进程保活 + 熔断重启）
-├── Init/S99gateway     # 开机自启脚本（OTA 替换 + 启动守护进程）
-└── Thirdparty/         # 第三方库：log、cJSON
+├── daemon/             # 守护进程（子进程保活 + 熔断重启 + 可选组件不拖垮整机）
+├── Init/               # 部署：S99gateway（自启脚本）、deploy-stage4.sh（一键部署）、
+│                       #       gateway-sim-slave.service（模拟从站）、gateway 的 drop-in
+└── Thirdparty/         # 第三方库：log、cJSON、rknn_api.h（随仓库走，保证 ABI 对齐）
 ```
 
 > 本仓库只收录网关主体代码。`makefile` 中的 `*_test` 目标依赖开发时使用的 `Test/` 目录，
