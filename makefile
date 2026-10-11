@@ -12,6 +12,7 @@ app_modbus := app/app_modbus.h app/app_modbus.c
 app_fusion := app/app_fusion.h app/app_fusion.c
 app_vision := app/app_vision.h app/app_vision.c
 app_rules := app/app_rules.h app/app_rules.c
+model_store := OTA/model_store.h OTA/model_store.c
 ota_http:= OTA/ota_http.c OTA/ota_http.h
 ota_version:= OTA/ota_version.c OTA/ota_version.h
 
@@ -325,7 +326,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
         app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub
+        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub model_store_test
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
@@ -339,6 +340,17 @@ clean-gateway:
 # 刻意不加 - 前缀：失败要让 make 直接报错。
 app_fusion_test: Test/app_fusion_test.c app/app_fusion.c app/app_fusion.h $(log) makefile
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -Iapp
+	./$@
+	-rm $@
+
+# ── 模型槽的脱机单测（阶段 5）──────────────────────────────────
+# model_store.c 把"验证模型能不能用"抽成了注入的回调，所以提交/拒绝/回滚的
+# 全部分支都能在 PC 上跑 —— 不需要板子、NPU、摄像头，也不需要真模型文件。
+# -DMODEL_STORE_DIR 指到 /tmp：这些用例要真的读写文件（原子写是它的一半）。
+# -lcrypto：sha256；cJSON：元数据解析。
+model_store_test: Test/model_store_test.c $(model_store) $(json) $(log) makefile
+	$(CC) $(CFLAGS) -DMODEL_STORE_DIR='"/tmp/gwmodel-test"' \
+	      $(filter %.c,$^) -o $@ -IThirdparty -Iapp -IOTA -lcrypto
 	./$@
 	-rm $@
 
