@@ -175,8 +175,34 @@ static int msgarrvd(void *context, char *topicName, int topicLen,
 
     if (fn != NULL)
     {
-        /* 处理器返回 0 表示处理成功 */
-        res = (fn((const char *)message->payload, message->payloadlen) == 0) ? 1 : 0;
+        int handled = fn((const char *)message->payload, message->payloadlen);
+
+        /*
+         * ⚠️ **无论处理器成功还是拒绝，这里都必须返回 1（已消费）。**
+         *
+         * 踩过的雷：旧写法是 `res = (handler(...) == 0) ? 1 : 0` ——
+         * 处理器**拒绝**一条消息时返回 0（"未消费"），而**这一版 paho
+         * 在 messageArrived 返回 0 之后会把后续报文流解析错位**：
+         * 实测（Test/paho_return_probe.c，连发 5 条同主题 QoS1 消息）——
+         *
+         *     返回值=1  → 5 次回调，payload 全对
+         *     返回值=0  → **10 次回调，从第 2 次起 payload 全是乱码**
+         *
+         * 也就是说"一条格式不对的下行消息"能把整条 MQTT 接收通道搞乱，
+         * 而 4b 之后规则下行走的是**同一条连接** —— 数据面的一条垃圾消息
+         * 会把控制面一起带走。
+         *
+         * 何况返回 0 的语义本来就是"没消费，请重投"：QoS1 下 broker 会
+         * 反复投递同一条**格式错误**的消息 —— 它永远不可能被消费成功，
+         * 于是变成一条永久的中毒消息。**拒绝也是一种处理结果**，
+         * 该 ACK 就 ACK，处理器是否接受只记日志（见 app_mqtt.h 的回调约定）。
+         */
+        if (handled != 0)
+        {
+            log_error("下行处理器拒绝了这条消息（%d 字节），已丢弃不重投",
+                      message->payloadlen);
+        }
+        res = 1;
     }
     else
     {
