@@ -356,7 +356,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
         app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub model_store_test model_ota_test app_model_test
+        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub model_pub model_store_test model_ota_test app_model_test
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
@@ -434,6 +434,13 @@ app_vision_ipc_test: Test/app_vision_ipc_test.c $(app_vision) $(app_fusion) $(ap
 # 回答"真正工作时是什么样"：云端订一个主题，只收到结论。
 cloud_monitor: Test/cloud_monitor.c $(json) makefile
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -lpaho-mqtt3c
+
+# ── 云端视角（下行）：发一条模型更新命令（阶段 5）────────────────
+# rules_pub 的姊妹。模型这条命令里有 64 位 sha256 和 80 个标签 ——
+# 手敲不现实，敲错了还分不清是"命令发错了"还是"网关处理错了"。
+# sha256 从文件**现算**，这是最不容易错的做法。
+model_pub: Test/model_pub.c $(json) makefile
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -lpaho-mqtt3c -lcrypto
 
 # ── 云端视角（下行）：发一条规则到 remote_to_gateway/rules（阶段 4b）──────
 # cloud_monitor 的镜像。规则 JSON 有 9 格，手敲既慢又容易改错地方 ——
