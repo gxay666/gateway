@@ -488,24 +488,41 @@ static void *write_task_func(void *arg)
     return NULL;
 }
 /**
- * @brief 设备接收远程消息的回调函数。
+ * @brief **数据面**下行处理器：把云端发来的数据帧写回下游设备。
  *
- * 由 MQTT 模块在收到下行消息时调用：将 JSON 消息转换为字符数组，
- * 写入下行缓冲区，并注册线程池任务将数据写回设备文件。
+ * 注册在 TOPIC_PULL（`remote_to_gateway`）上。控制面（规则）走的是
+ * 另一个主题、另一个处理器，由 app_rules 注册 —— 两者在 broker 层就分开了，
+ * 这里不需要、也**不应该**再看一眼 payload 去猜它是什么。
  *
- * @param json 收到的 JSON 格式消息字符串。
+ * ⚠️ payload **不是** NUL 结尾的 C 字符串（MQTT 载荷可以含任意字节），
+ *    长度由 len 给出；jsonToChars 要的是 C 字符串，所以这里显式拷一份补 '\0'。
+ *    旧实现直接把裸 payload 当 `char *json` 传下去，那是依赖 paho 恰好补了结束符。
+ *
+ * @param payload 收到的 JSON 消息（不一定 NUL 结尾）
+ * @param len     消息长度
  * @return int 成功返回 0，失败返回 -1。
  */
-/**
- * 设备接收远程消息的回调函数
- */
-static int receive_msg_callback(char *json)
+static int receive_msg_callback(const char *payload, int len)
 {
+    char json[APP_BUFFER_MAX_MESSAGE];
     // 将接收到的 JSON 消息转换为字符数组消息
     // 同样按 APP_BUFFER_MAX_MESSAGE 开 —— 它写进的 down_buffer 就是这个契约
     char chars_msg[APP_BUFFER_MAX_MESSAGE];
-    int msg_len = app_message_jsonToChars(json, chars_msg,
-                                          sizeof(chars_msg));
+    int msg_len;
+
+    if (payload == NULL || len <= 0)
+    {
+        return -1;
+    }
+    if (len >= (int)sizeof(json))
+    {
+        log_error("下行消息过长（%d 字节，上限 %d）", len, (int)sizeof(json) - 1);
+        return -1;
+    }
+    memcpy(json, payload, (size_t)len);
+    json[len] = '\0';
+
+    msg_len = app_message_jsonToChars(json, chars_msg, sizeof(chars_msg));
     if (msg_len == -1)
     {
         log_error("JSON 消息转换为字符数组消息失败");
@@ -545,8 +562,8 @@ int app_device_start()
     }
     device->read_thread_started = 1;
     log_debug("设备启动成功");
-    // 注册接收远程消息的回调处理函数
-    app_mqtt_registerRecvCallback(receive_msg_callback);
+    // 注册数据面下行（TOPIC_PULL）的处理器
+    app_mqtt_registerTopicHandler(TOPIC_PULL, receive_msg_callback);
     return 0;
 }
 /**

@@ -16,7 +16,22 @@
 #define CLIENTID "b253ba38-daf6-4b37-984f-5d8fdc6a1cfb" //  定义客户端的唯一标识符
 #endif
 #ifndef TOPIC_PULL
-#define TOPIC_PULL "remote_to_gateway" // 订阅的主题
+#define TOPIC_PULL "remote_to_gateway" // 订阅的主题：**数据面**下行
+#endif
+/*
+ * 控制面下行（阶段 4b）：云端往这里发融合规则。
+ *
+ * 为什么是**子主题**而不是在 TOPIC_PULL 里加个 "cmd" 字段：
+ * MQTT 的订阅是精确匹配的 —— 订了 `remote_to_gateway` **不会**收到
+ * `remote_to_gateway/rules`。两个平面因此在 broker 层就分开了，
+ * 各自还能单独配 ACL。反过来用同主题加字段，就又回到
+ * 「先解析 JSON 才知道该不该处理」——用载荷内容做路由，正是要避免的。
+ *
+ * ⚠️ 若 broker 配了精确主题 ACL，需要放行这一条；
+ *    漏了不会静默：订阅失败会打 error（但**不会**拖垮数据面，见 mqtt_connect_and_subscribe）。
+ */
+#ifndef TOPIC_RULES
+#define TOPIC_RULES TOPIC_PULL "/rules"
 #endif
 #ifndef TOPIC_PUSH
 #define TOPIC_PUSH "gateway_to_remote" // 发送消息的主题
@@ -84,8 +99,26 @@ int app_mqtt_isConnected(void);
 int app_mqtt_nextRetryDelay(int current);
 
 /**
- * @brief 注册接收处理接收到的消息的回调函数
+ * @brief 按主题注册下行消息的处理器（阶段 4b 起，替代原来的单一回调）
+ *
+ * ⚠️ **处理器拿到的是 `(payload, len)`，不含 topic** —— 这是有意的：
+ *    路由在**注册时**按主题就做完了，再把 topic 传进去只会诱发处理者
+ *    二次按 topic 分叉，而"按内容分叉"正是这次改造要消灭的东西。
+ *    代价：**一个函数不能同时服务两个主题**（要服务就注册两次、写两个函数）。
+ *
+ * ⚠️ **payload 不是 NUL 结尾的 C 字符串**：MQTT 载荷可以含任意字节，
+ *    长度由 len 给出。需要当字符串用请自己拷进缓冲补 '\0'。
+ *    （旧签名直接把它当 `char *json` 用，那是靠 paho 恰好会补一个 '\0' —— 不该依赖。）
+ *
+ * ⚠️ 回调在 **paho 的接收线程**上执行，不持有 mqtt_mtx。**不要在回调里做重活**
+ *    （解析、落盘、发网络请求）—— 那是 MQTT 收包的唯一通道，堵住它等于堵住整个下行。
+ *    正确做法是拷进自己的邮箱，交给别的线程处理（见 app_rules.c）。
+ *
+ * @param topic    要订阅/关心的主题（与 MQTTClient_subscribe 用的字符串逐字相同）
+ * @param callback 处理函数；传 NULL 表示注销该主题
+ * @return 0 成功；-1 参数非法或处理者表已满
  */
-void app_mqtt_registerRecvCallback(int (*callback)(char *json));
+int app_mqtt_registerTopicHandler(const char *topic,
+                                  int (*callback)(const char *payload, int len));
 
 #endif /* __APP_MQTT_H */

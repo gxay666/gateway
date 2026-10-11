@@ -3,7 +3,9 @@
  * @brief MQTT 客户端模块：负责与 MQTT 服务器建立连接、收发消息。
  *
  * 上行：本地设备数据 -> app_mqtt_send() 发布到 TOPIC_PUSH。
- * 下行：服务器下发到 TOPIC_PULL -> msgarrvd() 回调 -> recv_callback 处理。
+ * 下行：服务器下发 -> msgarrvd() 按 **topic** 查处理器表分发。
+ *       TOPIC_PULL（数据面，写下游设备）和 TOPIC_RULES（控制面，规则）
+ *       各自注册，互不串台 —— 这就是"两个平面"在代码里的落点。
  *
  * ══════════════════════════════════════════════════════════════════
  *  连接管理：一个专职线程，不是「启动时连一次」
@@ -42,8 +44,33 @@ static MQTTClient client;
 /** @brief 连接参数，初始化为默认值 */
 static MQTTClient_connectOptions conn_opts = MQTTClient_connectOptions_initializer;
 
-/** @brief 上层注册的接收消息回调；为 NULL 时收到的消息被丢弃 */
-static int (*recv_callback)(char *json) = NULL;
+/*
+ * ── 下行处理器表（阶段 4b）────────────────────────────────────
+ *
+ * 按**主题**注册处理器，msgarrvd 查表分发。原来的实现只有"一个回调"，
+ * 于是 msgarrvd 拿到 topicName 也只能丢掉 —— 云端发的每条消息都只能
+ * 按同一种语义解释（"写到下游设备去"）。控制面（规则）就是这样被挡在门外的。
+ *
+ * 表很小（下行主题就两个），线性查找足够；**不排序、不做哈希**，
+ * 因为可读性比那点查找开销值钱。
+ *
+ * 独立一把锁，**不复用 mqtt_mtx**：mqtt_mtx 是持锁做连接/发布的重锁，
+ * 在它下面跑用户回调会造成锁倒置（回调里若再碰 MQTT 就死锁）。
+ */
+#define MQTT_MAX_HANDLERS 4
+
+/** 主题名上限：`remote_to_gateway/rules` 才 24 字节，64 很宽松 */
+#define MQTT_TOPIC_MAX 64
+
+typedef struct
+{
+    char topic[MQTT_TOPIC_MAX]; /* 存拷贝 */
+    int (*fn)(const char *payload, int len);
+} MqttHandler;
+
+static MqttHandler g_handlers[MQTT_MAX_HANDLERS];
+static int g_handler_count = 0;
+static pthread_mutex_t g_handlers_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 /*
  * ⚠️ 一把锁保护**所有**对 client 的访问 —— 不能省。
@@ -91,26 +118,81 @@ static void delivered(void *context, MQTTClient_deliveryToken dt)
 }
 
 /**
+ * @brief 按主题找处理器。调用者**不要**持有 g_handlers_mtx（内部会加锁取一次）。
+ *
+ * @return 处理函数；没有注册则返回 NULL
+ */
+static int (*find_handler(const char *topic, int topic_len))(const char *, int)
+{
+    int (*fn)(const char *, int) = NULL;
+    int i;
+
+    pthread_mutex_lock(&g_handlers_mtx);
+    for (i = 0; i < g_handler_count; i++)
+    {
+        if ((int)strlen(g_handlers[i].topic) == topic_len &&
+            strncmp(g_handlers[i].topic, topic, (size_t)topic_len) == 0)
+        {
+            fn = g_handlers[i].fn;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_handlers_mtx);
+    return fn;
+}
+
+/**
  * @brief 消息到达回调：收到订阅主题的消息时由 MQTT 库调用。
  *
- * 将消息 payload 交给上层注册的 recv_callback 处理，处理完毕后
- * 释放库分配的消息与主题名内存。
+ * 按 **topic** 查处理器表分发，然后把裸 payload + 长度交给它 ——
+ * payload 不保证 NUL 结尾，长度必须显式传（旧实现把它当 C 字符串，
+ * 那是依赖 paho 恰好补了一个 '\0'）。
+ *
+ * ⚠️ 运行在 **paho 的接收线程**上，处理器里不要做重活（见头文件说明）。
  *
  * @param context  用户上下文，此处未使用。
  * @param topicName 主题名（由库分配，需 MQTTClient_free 释放）。
- * @param topicLen  主题名长度。
+ * @param topicLen  主题名长度；**为 0 时表示库没有给出长度**，需自己 strlen
+ *                  （paho 的行为：某些情况下不填这个字段）。
  * @param message   到达的消息（需 MQTTClient_freeMessage 释放）。
  * @return int 返回 1 表示消息已被消费（库会移除该消息），返回 0 表示处理失败。
  */
-// 返回0表示消息处理失败，返回1表示消息处理成功
 static int msgarrvd(void *context, char *topicName, int topicLen,
                     MQTTClient_message *message)
 {
     int res = 0;
-    if (recv_callback != NULL)
+    int len = topicLen;
+    int (*fn)(const char *, int) = NULL;
+
+    if (topicName != NULL)
     {
-        res = recv_callback((char *)message->payload) == 0 ? 1 : 0; // recv_callback返回0表示消息处理成功，返回1表示消息处理失败
+        if (len <= 0)
+        {
+            len = (int)strlen(topicName);
+        }
+        fn = find_handler(topicName, len);
     }
+
+    if (fn != NULL)
+    {
+        /* 处理器返回 0 表示处理成功 */
+        res = (fn((const char *)message->payload, message->payloadlen) == 0) ? 1 : 0;
+    }
+    else
+    {
+        /*
+         * 没注册处理器的主题：**限流**打日志（否则一个配错的主题能刷爆日志，
+         * 这个模块在"每 tick 重试"上已经吃过一次日志洪水的亏）。
+         */
+        static int warned = 0;
+
+        if (warned < 3 && topicName != NULL)
+        {
+            warned++;
+            log_error("收到没有处理器的主题（丢弃）：%.*s", len, topicName);
+        }
+    }
+
     MQTTClient_freeMessage(&message);
     MQTTClient_free(topicName);
     return res;
@@ -160,7 +242,7 @@ int app_mqtt_nextRetryDelay(int current)
 }
 
 /**
- * @brief 连接服务器并订阅下行主题。
+ * @brief 连接服务器并订阅下行主题（数据面 + 控制面两个）。
  *
  * @note 调用者必须已持有 mqtt_mtx（paho 同步 API 非线程安全）。
  * @return int 成功 0，失败 -1（失败时已把这次连接清干净，可以整体重来）。
@@ -182,6 +264,21 @@ static int mqtt_connect_and_subscribe(void)
         log_error("订阅下行主题 %s 失败，本次连接作废重来", TOPIC_PULL);
         MQTTClient_disconnect(client, TIMEOUT);
         return -1;
+    }
+
+    /*
+     * 控制面主题（规则）。
+     *
+     * ⚠️ 它失败**不作废连接** —— 与上面那条刻意不对称：
+     *    数据面是主业务，订不上就等于没有下行；而规则只是配置通道，
+     *    一个 ACL 没放行不该把整条上行一起拖死。
+     *    代价写清楚：这种情况下**上行照常、规则永远静默**，
+     *    所以这里必须打 error（不能只 debug）。
+     */
+    if (MQTTClient_subscribe(client, TOPIC_RULES, QOS) != MQTTCLIENT_SUCCESS)
+    {
+        log_error("订阅规则主题 %s 失败（数据面不受影响，但规则下发收不到）",
+                  TOPIC_RULES);
     }
     return 0;
 }
@@ -428,15 +525,45 @@ int app_mqtt_send(char *json)
 }
 
 /**
- * @brief 注册接收消息的回调函数。
+ * @brief 按主题注册下行消息的处理器。
  *
- * 收到订阅主题的消息时，msgarrvd() 会调用该回调并传入消息 payload。
- * 回调约定：返回 0 表示处理成功，返回非 0 表示处理失败。
+ * 见头文件里对签名与回调约定的完整说明（payload 不是 C 字符串、
+ * 运行在 paho 接收线程上、不要做重活）。
  *
- * @param callback 回调函数指针，参数为消息内容字符串。
+ * 重复注册同一主题 = 覆盖（后注册的生效），不报错 ——
+ * 这样"改主意"不用先注销。
  */
-void app_mqtt_registerRecvCallback(int (*callback)(char *json))
+int app_mqtt_registerTopicHandler(const char *topic,
+                                  int (*callback)(const char *payload, int len))
 {
-    // 注册接收回调函数
-    recv_callback = callback;
+    int i;
+
+    if (topic == NULL || topic[0] == '\0')
+    {
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_handlers_mtx);
+    for (i = 0; i < g_handler_count; i++)
+    {
+        if (strcmp(g_handlers[i].topic, topic) == 0)
+        {
+            g_handlers[i].fn = callback; /* 覆盖；callback 为 NULL 即注销 */
+            pthread_mutex_unlock(&g_handlers_mtx);
+            return 0;
+        }
+    }
+    if (g_handler_count >= MQTT_MAX_HANDLERS)
+    {
+        pthread_mutex_unlock(&g_handlers_mtx);
+        log_error("下行处理器表已满（%d），无法注册 %s", MQTT_MAX_HANDLERS, topic);
+        return -1;
+    }
+    /* 存**拷贝**而不是调用方的指针：调用方传什么进来都行，不用背"必须是字面量"的约定 */
+    snprintf(g_handlers[g_handler_count].topic,
+             sizeof(g_handlers[g_handler_count].topic), "%s", topic);
+    g_handlers[g_handler_count].fn = callback;
+    g_handler_count++;
+    pthread_mutex_unlock(&g_handlers_mtx);
+    return 0;
 }
