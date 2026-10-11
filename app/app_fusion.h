@@ -36,7 +36,12 @@
 /** 上行文本上限：与 MODBUS_MSG_MAX 对齐（帧 ≤128 字节） */
 #define FUSION_TEXT_MAX MODBUS_MSG_MAX
 
-/** 判定成"有人"的类别名。换成别的检测模型时改这里（或 4b 做成可下发） */
+/**
+ * 判定成"有人"的类别名的**默认值**（表里的初值）。
+ *
+ * 4b 之后它只是"出厂默认"：真正生效的是 `FusionRuleTable.person_class`，
+ * 云端下发的规则里可以改（阶段 4b）。
+ */
 #ifndef FUSION_PERSON_CLASS
 #define FUSION_PERSON_CLASS "person"
 #endif
@@ -113,14 +118,28 @@ typedef enum
     FUS_SEV_ALARM = 2,  /* 严重告警 */
 } FusionSeverity;
 
+/**
+ * reason 的原因码上限（含结束符）—— **24，可用 23 个字符**。
+ *
+ * 为什么是这个数：reason 会进两处有长度约束的地方 ——
+ *   ① 上行文本 `FUS|sev=..|reason=%s|...`，整条 ≤ FUSION_TEXT_MAX(123)
+ *   ② 去重键 `sev|reason|vis|模型全名`
+ * 定长数组（而不是 `const char *`）是 4b 的前提：**表要能被整体拷贝着替换**，
+ * 指针成员会让"拷贝即交换"变成一场生命周期管理。
+ */
+#define FUSION_REASON_MAX 24
+
 typedef struct
 {
     FusionSeverity sev;
-    const char    *reason; /* 机器可读的原因码，进上行文本 */
+    char           reason[FUSION_REASON_MAX]; /* 机器可读的原因码，进上行文本 */
 } FusionDecision;
 
 /**
- * 规则表 3×3（方案 §三 的四个格子 + fail-safe）：
+ * 一张完整的规则表 = 版本号 + person 类名 + 3×3 的格子。
+ *
+ * ⚠️ **它是值类型**：整体赋值就是"换表"，拷贝出来就是快照。
+ *    也正因为如此，它必须自包含 —— 成员里不能有指针。
  *
  *   温度 \ 人     present                absent                  unknown(可见性失效)
  *   high          sev1 heat_worker        sev2 heat_no_person     sev2 heat_vislost
@@ -134,7 +153,34 @@ typedef struct
  *     和上面那条不同级。而且板子上没有真从站时 Modbus 常年离线，
  *     若判 sev2，验收和演示会被假告警淹没。
  */
+typedef struct
+{
+    int            version;                    /* ≥1，写进上行文本的 `rule=` */
+    char           person_class[FUSION_NAME_MAX]; /* 判成"有人"的类别名 */
+    FusionDecision cell[3][3];                 /* [FusionTemp][FusionPresence] */
+} FusionRuleTable;
+
 FusionDecision app_fusion_decide(FusionTemp t, FusionPresence p);
+
+/**
+ * 换表 / 读表 —— 阶段 4b 的控制面入口。
+ *
+ * ⚠️ **这两个函数不是线程安全的，而且是刻意如此**：规则的唯一执行者是
+ *    判定线程（app_vision 的 200ms tick），下发走的邮箱也是它排空的。
+ *    所谓"原子替换"不需要锁、也不需要指针交换 ——
+ *    **原子性来自"只有一个执行者"**，和项目里"Modbus 模块零锁"是同一条纪律。
+ *
+ *    启动时那次加载是唯一的例外：它跑在 `app_vision_start()` 里、
+ *    判定线程被创建**之前**，此时消费者还不存在，所以同样没有并发。
+ */
+void app_fusion_getRules(FusionRuleTable *out);
+void app_fusion_setRules(const FusionRuleTable *in);
+
+/** 当前生效的规则版本（进上行文本的 `rule=` 字段） */
+int app_fusion_ruleVersion(void);
+
+/** 把表还原成编译期默认表（版本回到 FUSION_RULE_VERSION）—— 测试用 */
+void app_fusion_resetRules(void);
 
 /* ══════════════════════════════════════════════════════════════
  *  判定输入
@@ -177,11 +223,21 @@ int app_fusion_buildInput(const ModbusPollSnap *polls, int poll_count,
  *  上报策略（融合结论 conn_type 5 与视觉结论 conn_type 4 共用）
  * ══════════════════════════════════════════════════════════════ */
 
+/**
+ * 去重键缓冲上限。
+ *
+ * 键 = `sev|reason|vis|模型全名`，最坏 1+1+23+1+5+1+47 = **79 字节**。
+ * 4b 之前是 64 —— 那是个靠"模型名恰好短"侥幸没出事的截断
+ * （截断会让两个不同的键判等，边沿触发就漏报了）。reason 放宽到 23 字符后
+ * 必然踩到，所以跟着表一起升到 96。
+ */
+#define FUSION_KEY_MAX 96
+
 typedef struct
 {
     int      inited;
-    char     last_key[64];    /* 上一次**发送成功**的去重键 */
-    char     pending_key[64]; /* 本次要发的键（发送成功后由 commit 提交） */
+    char     last_key[FUSION_KEY_MAX];    /* 上一次**发送成功**的去重键 */
+    char     pending_key[FUSION_KEY_MAX]; /* 本次要发的键（发送成功后由 commit 提交） */
     unsigned seq;             /* 已成功发送的条数，进文本便于云端查漏 */
     long     last_pub_ms;
     long     retry_at_ms;     /* 发送失败后的静默期 */

@@ -17,9 +17,9 @@
  * ══════════════════════════════════════════════════════════════ */
 
 /*
- * 3×3 静态表，第一匹配即结论。写成表而不是 if-else 是有意的：
- * 4b（规则远程下发）要做的就是把这张表换成运行期解析出来的表，
- * decide() 只依赖表、不依赖具体规则，换的那天不用改别的代码。
+ * 3×3 表，查表即结论。写成表而不是 if-else 是有意的：
+ * 4b 把它换成了**运行期可替换**的结构（FusionRuleTable），
+ * decide() 只依赖表、不依赖具体规则 —— 换表那天确实没改别的代码。
  *
  * ⚠️ **用 C99 指定初始化器按下标写**，不靠"行的顺序和枚举一致"这种默契 ——
  *    第一版就是按"看得懂的顺序"排的（HIGH 在前、present 在前），
@@ -27,33 +27,77 @@
  *    于是"高温"被判成了"正常"，且**编译毫无怨言**。
  *    唯一发现它的是单测里的逐格断言 —— 这就是那张表存在的意义。
  */
-static const FusionDecision g_rules[3][3] = {
-    [FUS_TEMP_NORMAL] = {
-        [FUS_PRES_ABSENT] = {FUS_SEV_NONE, "ok"},
-        [FUS_PRES_PRESENT] = {FUS_SEV_NONE, "ok"},
-        [FUS_PRES_UNKNOWN] = {FUS_SEV_NONE, "vis_lost"},
-    },
-    [FUS_TEMP_HIGH] = {
-        [FUS_PRES_ABSENT] = {FUS_SEV_ALARM, "heat_no_person"},
-        [FUS_PRES_PRESENT] = {FUS_SEV_NOTICE, "heat_worker"},
-        [FUS_PRES_UNKNOWN] = {FUS_SEV_ALARM, "heat_vislost"},
-    },
-    [FUS_TEMP_UNKNOWN] = {
-        [FUS_PRES_ABSENT] = {FUS_SEV_NONE, "nodata"},
-        [FUS_PRES_PRESENT] = {FUS_SEV_NONE, "nodata"},
-        [FUS_PRES_UNKNOWN] = {FUS_SEV_NONE, "nodata"},
-    },
-};
+#define FUSION_DEFAULT_TABLE                                        \
+    {                                                               \
+        .version = FUSION_RULE_VERSION,                             \
+        .person_class = FUSION_PERSON_CLASS,                        \
+        .cell = {                                                   \
+            [FUS_TEMP_NORMAL] = {                                   \
+                [FUS_PRES_ABSENT] = {FUS_SEV_NONE, "ok"},           \
+                [FUS_PRES_PRESENT] = {FUS_SEV_NONE, "ok"},          \
+                [FUS_PRES_UNKNOWN] = {FUS_SEV_NONE, "vis_lost"},    \
+            },                                                      \
+            [FUS_TEMP_HIGH] = {                                     \
+                [FUS_PRES_ABSENT] = {FUS_SEV_ALARM, "heat_no_person"}, \
+                [FUS_PRES_PRESENT] = {FUS_SEV_NOTICE, "heat_worker"},  \
+                [FUS_PRES_UNKNOWN] = {FUS_SEV_ALARM, "heat_vislost"},  \
+            },                                                      \
+            [FUS_TEMP_UNKNOWN] = {                                  \
+                [FUS_PRES_ABSENT] = {FUS_SEV_NONE, "nodata"},       \
+                [FUS_PRES_PRESENT] = {FUS_SEV_NONE, "nodata"},      \
+                [FUS_PRES_UNKNOWN] = {FUS_SEV_NONE, "nodata"},      \
+            },                                                      \
+        },                                                          \
+    }
+
+/**
+ * 当前生效的表 —— **非 const**，因为它就是那个被换掉的东西。
+ *
+ * 生命周期约定（见 app_fusion.h 的声明注释）：只有判定线程写它，
+ * 启动时那次加载跑在判定线程创建之前，所以没有并发读者。
+ */
+static FusionRuleTable g_table = FUSION_DEFAULT_TABLE;
 
 FusionDecision app_fusion_decide(FusionTemp t, FusionPresence p)
 {
-    FusionDecision bad = {FUS_SEV_NONE, "invalid"};
+    /* reason 现在是内嵌数组，字面量要用复合字面量搬进来 */
+    const FusionDecision bad = {FUS_SEV_NONE, "invalid"};
 
     if ((int)t < 0 || (int)t > 2 || (int)p < 0 || (int)p > 2)
     {
         return bad;
     }
-    return g_rules[(int)t][(int)p];
+    return g_table.cell[(int)t][(int)p];
+}
+
+void app_fusion_getRules(FusionRuleTable *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+    *out = g_table;
+}
+
+void app_fusion_setRules(const FusionRuleTable *in)
+{
+    if (in == NULL)
+    {
+        return;
+    }
+    g_table = *in;
+}
+
+int app_fusion_ruleVersion(void)
+{
+    return g_table.version;
+}
+
+void app_fusion_resetRules(void)
+{
+    const FusionRuleTable def = FUSION_DEFAULT_TABLE;
+
+    g_table = def;
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -152,7 +196,7 @@ int app_fusion_buildInput(const ModbusPollSnap *polls, int poll_count,
         for (int i = 0; i < vis->n && i < FUSION_MAX_CLS; i++)
         {
             if (vis->cls[i].name[0] != '\0' &&
-                strcmp(vis->cls[i].name, FUSION_PERSON_CLASS) == 0)
+                strcmp(vis->cls[i].name, g_table.person_class) == 0)
             {
                 best = vis->cls[i].score_pct;
                 out->pres_cls = vis->cls[i].name;
@@ -298,7 +342,7 @@ int app_fusion_step(FusionUpPolicy *pol, const FusionInput *in, long now_ms,
                     char *out, int cap)
 {
     FusionDecision d;
-    char key[64];
+    char key[FUSION_KEY_MAX];
     char tbuf[16];
     char hbuf[16];
     const char *vis;
@@ -358,7 +402,7 @@ int app_fusion_step(FusionUpPolicy *pol, const FusionInput *in, long now_ms,
     n = snprintf(out, (size_t)cap,
                  "FUS|sev=%d|reason=%s|T=%s|H=%s|vis=%s|hb=%d|rule=%d|m=%s|seq=%u",
                  (int)d.sev, d.reason, tbuf, hbuf, vis, is_hb,
-                 FUSION_RULE_VERSION, hash, pol->seq + 1);
+                 g_table.version, hash, pol->seq + 1);
     if (n <= 0 || n >= cap)
     {
         log_error("融合结论文本过长（需 %d 字节，上限 %d）", n, cap);
