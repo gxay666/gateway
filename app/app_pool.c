@@ -74,7 +74,21 @@ int app_pool_init(int size)
         log_error("清理残留消息队列失败（继续启动）: %s", strerror(errno));
     }
     // 初始化消息队列
+    /*
+     * ⚠️ **三个字段都要显式写**，尤其 `mq_flags`。
+     *
+     * 它原来是没赋值的栈垃圾（只写了 mq_maxmsg / mq_msgsize）。栈上那一格
+     * 恰好带上了 O_NONBLOCK 位时，队列变成非阻塞 —— 队列满时 `mq_send`
+     * 返回 EAGAIN 而不是等一等，worker 那侧 `mq_receive` 拿到 EAGAIN 之后
+     * **打印一行就 break 退出**，5 个 worker 陆续死光，上行静默瘫痪。
+     *
+     * 现场表现是"进程活着、日志没报错、但什么都不发了" ——
+     * 和"跳野地址"完全是两个症状，根因却是同一个：结构体没初始化干净。
+     * 0 = 阻塞语义（缺省），也正是这里要的行为。
+     */
     struct mq_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.mq_flags = 0;
     attr.mq_maxmsg = 10;
     attr.mq_msgsize = sizeof(Task);
     if ((mq = mq_open(MQ_NAME, O_CREAT | O_RDWR, 0666, &attr)) == -1)
