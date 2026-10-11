@@ -338,7 +338,13 @@ static void recv_client(void)
     log_debug("视觉状态：seq=%lld chg=%d cam=%d 类别数=%d", msg.seq, msg.chg, msg.cam_ok, g_vis.n);
     if (msg.chg)
     {
-        if (msg.vis.n == 0)
+        if (!msg.cam_ok)
+        {
+            /* ⚠️ 别写成"画面清空" —— 那是"看过了、没人"的意思，
+               而 cam=0 是"根本没看成"，两者对融合判断完全相反 */
+            log_info("视觉：取流不可用（cam=0，去抖后确认）");
+        }
+        else if (msg.vis.n == 0)
         {
             log_info("视觉：画面清空（去抖后确认）");
         }

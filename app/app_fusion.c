@@ -272,6 +272,18 @@ void app_fusion_fail(FusionUpPolicy *pol, long now_ms)
      * 但要把重试时刻推后，否则上行坏掉时每 200ms tick 都会重锤一次。
      */
     pol->retry_at_ms = now_ms + FUSION_RETRY_MS;
+
+    /*
+     * ⚠️ inited 也必须在**这里**置上，不能只在 commit 里置。
+     *
+     * inited 的含义是"这个策略已经开始用了"，不是"已经成功发出去过"。
+     * 只在 commit 置的话，**第一条就发不出去**的场景（上行一开始就是坏的，
+     * 或者线程池没起来）会让 `!inited` 永远成立 → 每个 tick 都当"首条必发"
+     * 重试一次 → 板端实测 28 行/秒的日志洪水，还会把上行缓冲区塞满，
+     * **连 Modbus 的数据帧都发不出去**（那是主链路）。
+     * 这个 bug 单测漏掉的原因就是：单测里第一次失败前总已经成功发过几次。
+     */
+    pol->inited = 1;
 }
 
 void app_fusion_reset(FusionUpPolicy *pol)

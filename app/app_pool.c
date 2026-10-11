@@ -8,7 +8,16 @@
 #include <pthread.h>
 #include <time.h>
 #include <sys/types.h>
-static char *MQ_NAME = "/app_pool_mq";
+/*
+ * 队列名。⚠️ 用 #ifndef 包住可 -D 覆盖：**不用 root 做端到端验证**时，
+ * 测试实例不能去抢线上实例（root 建的）那个队列 —— 名字一样会 open 失败，
+ * 表现为「线程池没起来」，而日志里只有一行 perror，极难往这上面想。
+ * 板端实测踩过：缓冲区因此永远不排空，连 Modbus 数据帧都被顶掉。
+ */
+#ifndef APP_POOL_MQ_NAME
+#define APP_POOL_MQ_NAME "/app_pool_mq"
+#endif
+static const char *MQ_NAME = APP_POOL_MQ_NAME;
 static mqd_t mq;
 static pthread_t *threads;
 static int thread_num;

@@ -48,6 +48,14 @@ AI_INC     :=
 AI_LIBPATH :=
 
 IPATHS := -IThirdparty -Iapp -IOTA -Idaemon -Iai
+
+# ── 视觉结论通道的 socket 路径：**单一来源** ──────────────────────
+# 同一个 -D 同时喂给 gateway（app_vision 一侧）和 gateway-ai（ai_link 一侧）。
+# 两边各留一份默认值迟早会不一致，那时的现场是「ai 连不上，但 app 说自己在监听」，
+# 查起来要命。板端部署用默认的 /run；不用 root 的端到端验证时：
+#     make VISION_SOCK=/home/orangepi/stage4/vision.sock gateway gateway-ai
+VISION_SOCK ?= /run/gateway-vision.sock
+VISION_DEF  := -DGATEWAY_VISION_SOCK='"$(VISION_SOCK)"'
 # -lpthread / -lrt：老 glibc（<2.34，如 Debian 11、Ubuntu 20.04）里 pthread 和
 # 消息队列是独立的库，不显式链接会报 undefined reference to pthread_create / mq_open。
 # 新 glibc 已合并进 libc，加上也无害。
@@ -210,7 +218,7 @@ app_pool_edge_test: Test/app_pool_edge_test.c $(app_pool) $(log)
 # 少了这一条，改了下面这些 -D 宏或 CFLAGS 之后 make 会说「已是最新」，
 # 你跑的还是旧二进制 —— 而且新加的宏在 strings 里查不到，极难往这上面想。
 gateway: $(SRCS) makefile
-	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
+	$(CC) $(CFLAGS) $(VISION_DEF) $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
 
 # ── PC 自测版：设备路径指到一对 PTY 的从端，用假从站跑通全链路 ──
 # 不接 485 硬件、不接真从站，就能看到主站发请求 / 重试 / 解码 / 上报。
@@ -222,7 +230,7 @@ gateway: $(SRCS) makefile
 # 上行随后会报「发送消息到 MQTT 服务器失败」—— 那恰好证明帧已经走到了
 # app_mqtt_send，正是我们要看的。
 gateway-pc: $(SRCS) makefile
-	$(CC) $(CFLAGS) -DDEVICE_FILE='"/tmp/ttyGW"' -DADDRESS='"tcp://127.0.0.1:9"' \
+	$(CC) $(CFLAGS) $(VISION_DEF) -DDEVICE_FILE='"/tmp/ttyGW"' -DADDRESS='"tcp://127.0.0.1:9"' \
 	      $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
 
 # ── 交叉编译（香橙派 3B / aarch64）─────────────────────────────
@@ -240,7 +248,7 @@ cross-compile: $(SRCS)
 	  echo "✗ 找不到 sysroot: $(CROSS_ROOT)"; \
 	  echo "  先在板子上装好依赖，再从 PC 执行 rsync 拉取（见 docs/note.md）"; \
 	  exit 1; }
-	$(CROSS_CC) $(CROSS_FLAGS) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
+	$(CROSS_CC) $(CROSS_FLAGS) $(VISION_DEF) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
 	@file gateway-aarch64
 
 # ── 视觉推理进程（**独立可执行文件，不链进 gateway**）────────────────
@@ -267,7 +275,7 @@ $(ai_log_o): Thirdparty/log/log.c Thirdparty/log/log.h makefile
 	$(CC) -O2 -g -Wall -c $< -o $@ -IThirdparty
 
 gateway-ai: $(ai_src) $(ai_hdr) $(ai_log_o) makefile
-	$(CXX) $(AI_FLAGS) $(AI_INC) $(filter %.cpp,$^) $(ai_log_o) -o $@ \
+	$(CXX) $(AI_FLAGS) $(AI_INC) $(VISION_DEF) $(filter %.cpp,$^) $(ai_log_o) -o $@ \
 	       $(IPATHS) $(AI_LIBS) $(AI_LIBPATH)
 
 # ── 结论通道客户端单测（阶段 4）────────────────────────────────
@@ -285,7 +293,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
 	  exit 1; }
 	$(CROSS_CC) --sysroot=$(CROSS_ROOT) -O2 -g -Wall -c Thirdparty/log/log.c \
 	            -o $(AI_BUILD)/ai_log_aarch64.o -IThirdparty
-	$(CROSS_CXX) --sysroot=$(CROSS_ROOT) $(AI_FLAGS) $(AI_INC) \
+	$(CROSS_CXX) --sysroot=$(CROSS_ROOT) $(AI_FLAGS) $(AI_INC) $(VISION_DEF) \
 	             $(filter %.cpp,$^) $(AI_BUILD)/ai_log_aarch64.o -o $@ \
 	             $(IPATHS) $(AI_LIBS) $(CROSS_LD) $(AI_LIBPATH)
 	@file $@
