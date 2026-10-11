@@ -72,6 +72,15 @@ DEVICE_DEF  := -DDEVICE_FILE='"$(DEVICE_FILE)"'
 # 默认 /root（持久数据在 SD 卡上；/var/log 是 zram 不能放高频写）。
 # 板端不用 root 做端到端验证、或 PC 上跑 gateway-pc 时覆盖掉：
 #     make gateway-pc RULES_FILE=/tmp/gateway-rules.json
+# ── 模型槽目录 + 允许下模型的 host 白名单：同理，单一来源 ──────────
+# 这一个 -D 必须同时喂给 gateway（app / update 都在里面）和 gateway-ai ——
+# 两边各留一份默认值的话，现场会是"AI 从空目录加载、update 往另一个目录下"。
+# 非 root 端到端验证：make MODEL_DIR=/home/orangepi/stage5 gateway gateway-ai
+MODEL_DIR      ?= /root/models
+MODEL_HOSTS    ?= 192.168.63.181
+MODEL_DEF      := -DMODEL_STORE_DIR='"$(MODEL_DIR)"'
+MODEL_HOST_DEF := -DMODEL_OTA_HOSTS='"$(MODEL_HOSTS)"'
+
 RULES_FILE ?= /root/gateway-rules.json
 RULES_DEF  := -DGATEWAY_RULES_FILE='"$(RULES_FILE)"'
 # PC 自测版另给一个默认：PC 上通常不是 root，写 /root 会失败 ——
@@ -242,7 +251,8 @@ app_pool_edge_test: Test/app_pool_edge_test.c $(app_pool) $(log)
 # 少了这一条，改了下面这些 -D 宏或 CFLAGS 之后 make 会说「已是最新」，
 # 你跑的还是旧二进制 —— 而且新加的宏在 strings 里查不到，极难往这上面想。
 gateway: $(SRCS) makefile
-	$(CC) $(CFLAGS) $(VISION_DEF) $(DEVICE_DEF) $(RULES_DEF) $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
+	$(CC) $(CFLAGS) $(VISION_DEF) $(DEVICE_DEF) $(RULES_DEF) $(MODEL_DEF) $(MODEL_HOST_DEF) \
+	      $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
 
 # ── PC 自测版：设备路径指到一对 PTY 的从端，用假从站跑通全链路 ──
 # 不接 485 硬件、不接真从站，就能看到主站发请求 / 重试 / 解码 / 上报。
@@ -254,7 +264,8 @@ gateway: $(SRCS) makefile
 # 上行随后会报「发送消息到 MQTT 服务器失败」—— 那恰好证明帧已经走到了
 # app_mqtt_send，正是我们要看的。
 gateway-pc: $(SRCS) makefile
-	$(CC) $(CFLAGS) $(VISION_DEF) $(RULES_DEF_PC) -DDEVICE_FILE='"/tmp/ttyGW"' -DADDRESS='"tcp://127.0.0.1:9"' \
+	$(CC) $(CFLAGS) $(VISION_DEF) $(RULES_DEF_PC) $(MODEL_DEF) $(MODEL_HOST_DEF) \
+	      -DDEVICE_FILE='"/tmp/ttyGW"' -DADDRESS='"tcp://127.0.0.1:9"' \
 	      $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
 
 # ── 交叉编译（香橙派 3B / aarch64）─────────────────────────────
@@ -272,7 +283,7 @@ cross-compile: $(SRCS)
 	  echo "✗ 找不到 sysroot: $(CROSS_ROOT)"; \
 	  echo "  先在板子上装好依赖，再从 PC 执行 rsync 拉取（见 docs/note.md）"; \
 	  exit 1; }
-	$(CROSS_CC) $(CROSS_FLAGS) $(VISION_DEF) $(DEVICE_DEF) $(RULES_DEF) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
+	$(CROSS_CC) $(CROSS_FLAGS) $(VISION_DEF) $(DEVICE_DEF) $(RULES_DEF) $(MODEL_DEF) $(MODEL_HOST_DEF) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
 	@file gateway-aarch64
 
 # ── 视觉推理进程（**独立可执行文件，不链进 gateway**）────────────────
@@ -298,9 +309,25 @@ $(ai_log_o): Thirdparty/log/log.c Thirdparty/log/log.h makefile
 	@mkdir -p $(AI_BUILD)
 	$(CC) -O2 -g -Wall -c $< -o $@ -IThirdparty
 
-gateway-ai: $(ai_src) $(ai_hdr) $(ai_log_o) makefile
-	$(CXX) $(AI_FLAGS) $(AI_INC) $(VISION_DEF) $(filter %.cpp,$^) $(ai_log_o) -o $@ \
-	       $(IPATHS) $(AI_LIBS) $(AI_LIBPATH)
+# gateway-ai 要读模型槽（路径解析 / 验证后提交），所以得链 model_store.c ——
+# 它是 C，连同它依赖的 cJSON 都只能用 $(CC) 编成 .o 再链（理由同 ai_log.o：
+# C++ 不允许 void* → FILE* 的隐式转换，g++ 直接编 C 会报错）。
+# -lcrypto：model_store 里算 sha256 用 OpenSSL EVP。
+model_store_o := $(AI_BUILD)/model_store.o
+cjson_o       := $(AI_BUILD)/cjson.o
+
+$(model_store_o): OTA/model_store.c OTA/model_store.h makefile
+	@mkdir -p $(AI_BUILD)
+	$(CC) -O2 -g -Wall -c $< -o $@ -IThirdparty -IOTA
+
+$(cjson_o): Thirdparty/cJSON/cJSON.c Thirdparty/cJSON/cJSON.h makefile
+	@mkdir -p $(AI_BUILD)
+	$(CC) -O2 -g -Wall -c $< -o $@ -IThirdparty
+
+gateway-ai: $(ai_src) $(ai_hdr) $(ai_log_o) $(model_store_o) $(cjson_o) makefile
+	$(CXX) $(AI_FLAGS) $(AI_INC) $(VISION_DEF) $(MODEL_DEF) $(filter %.cpp,$^) \
+	       $(ai_log_o) $(model_store_o) $(cjson_o) -o $@ \
+	       $(IPATHS) $(AI_LIBS) $(AI_LIBPATH) -lcrypto
 
 # ── 结论通道客户端单测（阶段 4）────────────────────────────────
 # 自带一个假 app（Unix socket 监听端），不需要板子、摄像头、rknn。

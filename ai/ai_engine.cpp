@@ -12,6 +12,8 @@
  */
 
 #include "ai_engine.h"
+#include "model_store.h"  /* model_check_out_dims —— 纯函数，PC 上可单测 */
+#include "ai_capture.h"   /* AI_MODEL_W/H */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -381,6 +383,40 @@ AiEngine *ai_engine_load(const char *model_path, const char *labels_path,
                        sizeof(e->out_attr[i])) < 0)
         {
             snprintf(e->err, sizeof(e->err), "查询输出 %u 属性失败", i);
+            return fail(e, errbuf, errlen);
+        }
+    }
+
+    /*
+     * ⚠️ **输出形状必须校验** —— 上面只读了 zp/scale，`dims` 一直没人看。
+     *
+     * `OBJ_CLASS_NUM`（80）是编译期常量，后处理 process_head 按它算通道偏移
+     * （`base = (a * (5 + OBJ_CLASS_NUM)) * grid_len`）。所以一个"3 个输出、
+     * 但类别数是 20"或"输入 320×320"的模型**能通过上面全部检查**，
+     * 然后**静默产出垃圾框** —— 没有一句报错。
+     *
+     * 阶段 5 之前这无所谓（模型只能重刷固件换，换的时候人就在现场）；
+     * 是"模型能远程推上来"让这个洞变得可达的。
+     * 判断本身放在 model_store.c 里做纯函数，PC 上就能单测。
+     */
+    for (uint32_t i = 0; i < e->io_num.n_output && i < 3; i++)
+    {
+        int d[4] = {0, 0, 0, 0};
+
+        for (uint32_t k = 0; k < e->out_attr[i].n_dims && k < 4; k++)
+        {
+            d[k] = (int)e->out_attr[i].dims[k];
+        }
+        if (model_check_out_dims(d, (int)e->out_attr[i].n_dims, (int)i,
+                                 OBJ_CLASS_NUM, AI_MODEL_W, AI_MODEL_H) != 0)
+        {
+            snprintf(e->err, sizeof(e->err),
+                     "输出 %u 形状 [%d,%d,%d,%d]，期望 [1,%d,%d,%d]"
+                     "（类别数不是 %d，或者输入不是 %dx%d？）",
+                     i, d[0], d[1], d[2], d[3],
+                     3 * (5 + OBJ_CLASS_NUM),
+                     AI_MODEL_W / (8 << i), AI_MODEL_W / (8 << i),
+                     OBJ_CLASS_NUM, AI_MODEL_W, AI_MODEL_H);
             return fail(e, errbuf, errlen);
         }
     }

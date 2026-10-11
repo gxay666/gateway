@@ -1056,6 +1056,38 @@ int model_result_write(const char *leaf, const char *cmd_id, const char *res,
     return model_write_atomic(path, json, n);
 }
 
+int model_cmdId_read(const char *leaf, char *id, int cap)
+{
+    char path[PATH_MAX];
+    char buf[256];
+    cJSON *root;
+    const cJSON *jc;
+    int rc;
+
+    if (id != NULL && cap > 0) { id[0] = '\0'; }
+    if (model_store_path(path, (int)sizeof(path), leaf) != 0)
+    {
+        return -1;
+    }
+    rc = read_text(path, buf, (int)sizeof(buf));
+    if (rc != 0)
+    {
+        return rc;
+    }
+    root = cJSON_Parse(buf);
+    if (root == NULL)
+    {
+        return -1;
+    }
+    jc = cJSON_GetObjectItem(root, "cmd_id");
+    if (jc != NULL && cJSON_IsString(jc) && jc->valuestring != NULL && id != NULL)
+    {
+        snprintf(id, (size_t)cap, "%s", jc->valuestring);
+    }
+    cJSON_Delete(root);
+    return 0;
+}
+
 int model_result_read(const char *leaf, char *cmd_id, int ccap, char *res, int rcap,
                       char *err, int ecap)
 {

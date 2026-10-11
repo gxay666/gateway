@@ -304,6 +304,9 @@ int model_result_write(const char *leaf, const char *cmd_id, const char *res,
 int model_result_read(const char *leaf, char *cmd_id, int ccap, char *res, int rcap,
                       char *err, int ecap);
 
+/** 从一个小 JSON 文件里取 `cmd_id`（AI 侧读 rollback.json 用）。0 成功 */
+int model_cmdId_read(const char *leaf, char *id, int cap);
+
 /** 缓刑期跑满：把 proven 置 1。@return 0 成功 */
 int model_store_markProven(void);
 

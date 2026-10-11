@@ -1,7 +1,9 @@
 #include "log/log.h"
+#include "model_ota.h"   /* 阶段 5：模型 OTA 与固件巡检共用一个 update 进程 */
 #include "ota_version.h"
 #include <unistd.h>
 #include "ota_http.h"
+#include "app_common.h"  /* app_common_getMonoTimeMs —— 单调时钟 */
 #include "cJSON/cJSON.h"
 #include <openssl/evp.h>
 #include <sys/reboot.h>
@@ -143,12 +145,46 @@ void ota_version_printVersion()
     log_debug("当前版本号: %d.%d.%d", VERSION_MAJOR, VERSION_MINOR,
               VERSION_PATCH);
 }
-int ota_version_checkDailyUpdate()
+/**
+ * `gateway update` 子进程的主循环：固件 OTA 按天巡检 + **模型 OTA 按秒认领**。
+ *
+ * ⚠️⚠️ **这个函数永远不返回，而且任何一条路径都不许让进程非零退出。**
+ *
+ *     守护进程给 `update` 配的是 `reboot_on_failure = 1`（`daemon_runner.c:88-90`），
+ *     而它数的是**原始 wait 状态非零**：崩溃、被信号杀、exit(1) 都算一次失败，
+ *     累计 11 次就 `reboot()` 整机。于是"模型下载失败 11 次"会变成
+ *     **一次莫名其妙的整机重启** —— 现场没人会往"下模型"上想。
+ *
+ *     所以下面每一次循环体都包在"记日志继续"里，绝不 return / exit。
+ *
+ * 为什么模型是 2 秒轮询而不是事件驱动（inotify 之类）：
+ * 这是"配置变更"级别的事件，2 秒延迟无所谓；而 2 秒恰好和守护进程的巡检同频，
+ * 少一个需要理解的时间维度。
+ */
+int ota_version_checkDailyUpdate(void)
 {
-    while (1)
+    long long next_fw_check = 0; /* 单调时钟（板子没有 RTC，墙上钟不可信） */
+
+    for (;;)
     {
-        ota_version_checkUpdate();
-        log_debug("等待 24 小时后再次检查更新");
-        sleep(60 * 60 * 24);
+        /* ── 模型 OTA：认领 pending.json（没有就立刻返回 1） ── */
+        if (model_ota_runOnce() < 0)
+        {
+            log_warn("模型 OTA 这一轮没跑起来（参数/环境问题），继续等下一轮");
+        }
+
+        /* ── 固件 OTA：按天巡检（启动时先查一次） ── */
+        {
+            long long now = (long long)app_common_getMonoTimeMs();
+
+            if (now >= next_fw_check)
+            {
+                ota_version_checkUpdate();
+                next_fw_check = now + 24LL * 60 * 60 * 1000;
+                log_debug("固件更新：%lld 秒后再查", (long long)(24 * 60 * 60));
+            }
+        }
+        sleep(2);
     }
+    return 0; /* 不可达；写上是为了让"永不返回"这件事在编译器面前也是显式的 */
 }

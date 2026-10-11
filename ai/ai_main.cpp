@@ -33,6 +33,10 @@
 #include "ai_capture.h"
 #include "ai_engine.h"
 #include "ai_link.h"
+#include "model_store.h"
+
+#include <limits.h>
+#include <unistd.h>
 
 /* ⚠️ Thirdparty/log/log.h 是**上游的 C 头文件，没有 extern "C" 守卫**
  *    （对比 cJSON.h —— 那个上游自带）。
@@ -228,6 +232,37 @@ static char g_model_name[64] = "?";
 static char g_model_hash[16] = "?";
 static int  g_model_labels = 0;
 
+/* ══════════════════════════════════════════════════════════════
+ *  阶段 5：模型槽
+ *
+ *  为什么模型**必须由本进程来换**：`rknn_init` 只有链了 librknnrt 的进程能做。
+ *  往 `gateway` 里链 librknnrt 会违反「AI 独立成进程」那条硬约束
+ *  （见文件头：.so 缺失时不能影响 app/ota/version），所以
+ *  **验证一个模型能不能用，只有这里能做**。
+ *  于是分工是：update 只把候选文件准备好，**提交（写 active）由这里做**。
+ *  —— 和 4b「规则表只有一个提交者」是同一条纪律。
+ * ══════════════════════════════════════════════════════════════ */
+
+static AiEngine *g_eng = NULL;                 /* 当前引擎（model_tick 要能换掉它） */
+static AiEngine *g_pending_eng = NULL;         /* verify 回调加载成功、还没被采纳的那个 */
+static char g_model_path[PATH_MAX] = "";
+static char g_labels_path[PATH_MAX] = "";
+static long long g_proven_at = 0;              /* >0 = 缓刑计时起点（单调时钟） */
+
+/* 去抖状态 —— 从 main 的局部变量提上来，因为换模型时要把它们清零：
+ * 旧模型确认下来的类别集合在新模型下没有意义，不清零的话要等一个心跳周期
+ * 云端才知道"换过了"。 */
+static int g_conf_sig[AI_MAX_DET];
+static int g_conf_n = -1;
+static int g_cand_sig[AI_MAX_DET];
+static int g_cand_n = -1;
+static int g_cand_cnt = 0;
+
+/** model_tick 的节流间隔：1 秒足够（换模型是低频操作），又不至于忙等 */
+#ifndef MODEL_TICK_MS
+#define MODEL_TICK_MS 1000
+#endif
+
 /**
  * @brief 把**已确认的类别集合**拼成 "person:0.92,dog:0.31"，分数取当前帧同类别的最高分。
  *
@@ -321,6 +356,208 @@ static void link_publish(long long now, int chg, int cam_ok, const char *cls_kv)
  * 顺带每 2 秒补一条 cam=0 的状态：让 app 判"视觉不可用"（fail-safe），
  * 而不是干等新鲜度超时（30 秒）才知道。
  */
+/**
+ * 把当前生效模型的路径解析出来。
+ *
+ * 优先级：**argv（开发/调试）> 模型槽（正常）> 编译期默认（还没迁移时的兜底）**。
+ * 槽布局是 `<MODEL_STORE_DIR>/<stem>.rknn`，而 `stem` 就是模型名 ——
+ * 所以 HELLO 里那个"取 basename 去掉 .rknn"的推导不用改。
+ */
+static void resolve_model_paths(const char *argv_model, const char *argv_labels)
+{
+    char stem[MODEL_STEM_MAX];
+
+    if (argv_model != NULL)
+    {
+        snprintf(g_model_path, sizeof(g_model_path), "%s", argv_model);
+        snprintf(g_labels_path, sizeof(g_labels_path), "%s",
+                 (argv_labels != NULL) ? argv_labels : "");
+        return;
+    }
+    if (model_ptr_read("active", stem, (int)sizeof(stem)) == 0 &&
+        model_slot_path(g_model_path, (int)sizeof(g_model_path), stem, ".rknn") == 0 &&
+        model_slot_path(g_labels_path, (int)sizeof(g_labels_path), stem, ".labels.txt") == 0 &&
+        access(g_model_path, R_OK) == 0)
+    {
+        return;
+    }
+    /* 槽里没有（还没迁移 / 干净板子）—— 退回编译期默认，行为与阶段 4 一致 */
+    snprintf(g_model_path, sizeof(g_model_path), "%s", AI_MODEL_DEFAULT);
+    snprintf(g_labels_path, sizeof(g_labels_path), "%s", AI_LABELS_DEFAULT);
+}
+
+/** promote / rollback 的验证回调：**真加载一次**。成功时把新引擎暂存起来 */
+static int model_verify_cb(const char *model, const char *labels, char *err, size_t errlen)
+{
+    AiEngine *e = ai_engine_load(model, labels, err, errlen);
+
+    if (e == NULL)
+    {
+        return -1;
+    }
+    if (g_pending_eng != NULL)
+    {
+        ai_engine_free(g_pending_eng); /* 上一次没被采纳的，别漏 */
+    }
+    g_pending_eng = e;
+    return 0;
+}
+
+/**
+ * 换成刚验证过的那个引擎，并**当场把新模型身份报出去**。
+ *
+ * ⚠️ `link_tick` 只在**刚连上**时发 HELLO（它不是周期消息），所以换完模型
+ *    必须自己补发一条 —— 否则云端要等到链路重连才看得到新哈希，
+ *    而"归因即回执"（`m=` 变了就是换成了）正是本阶段的验收证据。
+ */
+static void adopt_engine(void)
+{
+    const char *slash;
+    const char *dot;
+
+    if (g_pending_eng == NULL)
+    {
+        return;
+    }
+    if (g_eng != NULL)
+    {
+        ai_engine_free(g_eng);
+    }
+    g_eng = g_pending_eng;
+    g_pending_eng = NULL;
+
+    slash = strrchr(g_model_path, '/');
+    snprintf(g_model_name, sizeof(g_model_name), "%s", (slash != NULL) ? slash + 1 : g_model_path);
+    dot = strrchr(g_model_name, '.');
+    if (dot != NULL)
+    {
+        g_model_name[dot - g_model_name] = '\0';
+    }
+    snprintf(g_model_hash, sizeof(g_model_hash), "%08x", ai_engine_modelHash(g_eng));
+    g_model_labels = ai_engine_labelCount(g_eng);
+
+    if (g_link != NULL)
+    {
+        ai_link_sendHello(g_link, g_model_name, g_model_hash, g_model_labels);
+    }
+    g_link_need_resync = 1;
+
+    /* 去抖清零：旧模型确认下来的类别集合在新模型下没有意义 */
+    g_conf_n = -1;
+    g_cand_n = -1;
+    g_cand_cnt = 0;
+
+    g_proven_at = (long long)now_ms(); /* 缓刑从这一刻算起 */
+    log_info("模型已切换：%s@%s（%d 类），进入 %ld 秒缓刑期",
+             g_model_name, g_model_hash, g_model_labels, (long)(MODEL_PROBATION_MS / 1000));
+}
+
+/**
+ * 每个 tick 看一眼模型槽。**三个调用点**（见各处注释）：
+ *   ① 启动时的加载重试循环  ② sleep_ms_link 的分片里  ③ 取帧循环里
+ *
+ * 只放帧循环是不够的：摄像头不在时进程一直在 sleep_ms_link 里打转，
+ * 永远走不到帧循环 —— 而"摄像头不在 + 云端推个模型上来"完全是正常运维场景。
+ */
+static void model_tick(long long now)
+{
+    static long long last = 0;
+    char detail[256];
+    char stem[MODEL_STEM_MAX];
+    char cmd_id[MODEL_CMD_ID_MAX] = "";
+    int err = 0;
+    int rc;
+
+    if (now - last < MODEL_TICK_MS)
+    {
+        return;
+    }
+    last = now;
+
+    /* ① 缓刑期满 → 转正（"能加载"和"能一直跑"是两回事，见 model_store.h） */
+    if (g_proven_at > 0 && now - g_proven_at >= MODEL_PROBATION_MS)
+    {
+        if (model_store_markProven() == 0)
+        {
+            log_info("新模型跑满缓刑期，标记为可用");
+        }
+        g_proven_at = 0;
+    }
+
+    /* ② 回滚请求（app 写 rollback.json 转交过来） */
+    {
+        char rb[PATH_MAX];
+
+        if (model_store_path(rb, (int)sizeof(rb), "rollback.json") == 0 &&
+            access(rb, F_OK) == 0)
+        {
+            (void)model_cmdId_read("rollback.json", cmd_id, (int)sizeof(cmd_id));
+            detail[0] = '\0';
+            rc = model_store_rollback(model_verify_cb, &err, detail, (int)sizeof(detail));
+            model_unlink(rb);
+            if (rc == 0)
+            {
+                resolve_model_paths(NULL, NULL); /* 路径跟着 active 走 */
+                adopt_engine();
+                model_result_write("apply_result.json", cmd_id, "rolled_back", NULL, NULL);
+            }
+            else
+            {
+                log_error("回滚失败：%s（%s）", model_errName(err), detail);
+                model_result_write("apply_result.json", cmd_id, "failed",
+                                   model_errName(err), detail);
+            }
+            if (g_pending_eng != NULL)
+            {
+                ai_engine_free(g_pending_eng);
+                g_pending_eng = NULL;
+            }
+            return;
+        }
+    }
+
+    /* ③ 候选模型就位 → 验证 → 提交 */
+    if (model_ptr_read("candidate", stem, (int)sizeof(stem)) != 0)
+    {
+        return; /* 没有候选是常态 */
+    }
+    (void)model_cmdId_read("candidate.meta.json", cmd_id, (int)sizeof(cmd_id));
+    {
+        ModelMeta m;
+
+        if (model_meta_read(stem, &m, NULL) == 0)
+        {
+            snprintf(cmd_id, sizeof(cmd_id), "%s", m.cmd_id);
+        }
+    }
+
+    detail[0] = '\0';
+    rc = model_store_promote(model_verify_cb, &err, detail, (int)sizeof(detail));
+    if (rc == 0)
+    {
+        char cur[MODEL_STEM_MAX];
+
+        if (model_ptr_read("active", cur, (int)sizeof(cur)) == 0)
+        {
+            model_slot_path(g_model_path, (int)sizeof(g_model_path), cur, ".rknn");
+            model_slot_path(g_labels_path, (int)sizeof(g_labels_path), cur, ".labels.txt");
+        }
+        adopt_engine();
+        model_result_write("apply_result.json", cmd_id, "applied", NULL, NULL);
+    }
+    else if (rc == -1)
+    {
+        log_error("模型提交被拒：%s（%s）", model_errName(err), detail);
+        model_result_write("apply_result.json", cmd_id, "failed",
+                           model_errName(err), detail);
+    }
+    if (g_pending_eng != NULL) /* 被拒时可能已经有加载成功的引擎没被采纳 */
+    {
+        ai_engine_free(g_pending_eng);
+        g_pending_eng = NULL;
+    }
+}
+
 static void sleep_ms_link(int ms)
 {
     int slept = 0;
@@ -334,6 +571,10 @@ static void sleep_ms_link(int ms)
         {
             link_tick((long long)now_ms());
         }
+        /* ⚠️ 这个循环是**摄像头不在时的常驻路径**：进程会一直在这里打转，
+         *    永远走不到取帧循环。换模型必须在这里也看一眼 ——
+         *    "摄像头不在 + 云端推个模型过来"是完全正常的运维场景。 */
+        model_tick((long long)now_ms());
         sleep_ms(200);
         slept += 200;
     }
@@ -341,8 +582,8 @@ static void sleep_ms_link(int ms)
 
 int main(int argc, char **argv)
 {
-    const char *model_path  = (argc > 1) ? argv[1] : AI_MODEL_DEFAULT;
-    const char *labels_path = (argc > 2) ? argv[2] : AI_LABELS_DEFAULT;
+    const char *argv_model  = (argc > 1) ? argv[1] : NULL;
+    const char *argv_labels = (argc > 2) ? argv[2] : NULL;
     const char *dev_path    = (argc > 3) ? argv[3] : AI_DEVICE_DEFAULT;
 
     if (argc > 1 && strcmp(argv[1], "-h") == 0)
@@ -366,6 +607,19 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
 
     log_info("视觉推理进程启动");
+
+    /*
+     * 阶段 5：把"升级前那个裸模型文件"纳入槽结构（幂等，重复跑无副作用）。
+     * 放在加载之前 —— 迁移一完成 active 指针就位，下面 resolve 就能用上。
+     * 失败只是回退到编译期默认路径，不影响本进程继续跑。
+     */
+    if (model_store_migrate() != 0)
+    {
+        log_warn("模型槽迁移失败，本次按编译期默认路径加载");
+    }
+    resolve_model_paths(argv_model, argv_labels);
+    log_info("模型路径：%s（标签 %s）", g_model_path,
+             (g_labels_path[0] != '\0') ? g_labels_path : "(无)");
 
     /* ═══════════ 加载模型：失败**退避重试，绝不退出** ═══════════
      *
@@ -391,14 +645,24 @@ int main(int argc, char **argv)
      *      **每次模型更新都会引发一次重启循环**。
      *      退避重试的语义正好是 OTA 需要的：文件一到位，它自己就起来了。
      */
-    AiEngine *eng = NULL;
     {
         int mback_ms = AI_BACKOFF_MIN_MS;
-        while (g_running && eng == NULL)
+        while (g_running && g_eng == NULL)
         {
             char why[256];
-            eng = ai_engine_load(model_path, labels_path, why, sizeof(why));
-            if (eng == NULL)
+
+            /*
+             * ⚠️ 加载失败的重试循环里也要 tick 模型槽：
+             *    一开始连一个能加载的模型都没有时会一直卡在这里，
+             *    而"板子上一张模型都没有、云端推一个上来它自己活了"
+             *    恰好是最好的演示场景。
+             */
+            model_tick((long long)now_ms());
+            if (g_eng == NULL)
+            {
+                g_eng = ai_engine_load(g_model_path, g_labels_path, why, sizeof(why));
+            }
+            if (g_eng == NULL)
             {
                 log_error("加载模型失败（%d ms 后重试）：%s", mback_ms, why);
                 sleep_ms(mback_ms);
@@ -406,28 +670,30 @@ int main(int argc, char **argv)
                            ? AI_BACKOFF_MAX_MS : mback_ms * 2;
             }
         }
-        if (eng == NULL)
+        if (g_eng == NULL)
         {
             return 0;   /* 只可能是收到 SIGTERM，正常退出 */
         }
     }
-    log_info("模型已加载：%s", model_path);
+    log_info("模型已加载：%s", g_model_path);
 
     /* ── 拉起结论通道（阶段 4）──
      * 放在模型加载**之后**：HELLO 里要报模型名和内容哈希，没有模型就没得报；
      * 而且"模型都没加载起来"时连上去报个空状态，只会让 app 误判成"画面清空"。
      * 连不上不是错误 —— ai_link 自己退避重连（app 可能还没起来）。 */
     {
-        const char *slash = strrchr(model_path, '/');
+        /* 名字 = basename 去掉 .rknn。槽布局是 <dir>/<stem>.rknn 而 stem 就是模型名，
+         * 所以这段推导在 4b 之前之后都成立，不用改（见 resolve_model_paths）。 */
+        const char *slash = strrchr(g_model_path, '/');
         const char *dot;
-        snprintf(g_model_name, sizeof(g_model_name), "%s", slash != NULL ? slash + 1 : model_path);
+        snprintf(g_model_name, sizeof(g_model_name), "%s", slash != NULL ? slash + 1 : g_model_path);
         dot = strrchr(g_model_name, '.'); /* 去掉 .rknn 后缀，名字短点好读 */
         if (dot != NULL)
         {
             ((char *)g_model_name)[dot - g_model_name] = '\0';
         }
-        snprintf(g_model_hash, sizeof(g_model_hash), "%08x", ai_engine_modelHash(eng));
-        g_model_labels = ai_engine_labelCount(eng);
+        snprintf(g_model_hash, sizeof(g_model_hash), "%08x", ai_engine_modelHash(g_eng));
+        g_model_labels = ai_engine_labelCount(g_eng);
         g_link = ai_link_open(NULL); /* NULL = 用编译期 GATEWAY_VISION_SOCK */
         log_info("结论通道：%s（模型 %s@%s，%d 类）",
                  (g_link != NULL) ? "已启用" : "开启失败（融合判断将拿不到视觉状态）",
@@ -445,11 +711,8 @@ int main(int argc, char **argv)
     /* 边沿触发 + 去抖的状态。
      * conf_n 初值 -1：保证第一帧无论有没有目标都会被当成一次「变化」，
      * 好确认链路是活的。（但走的是去抖路径，要连续 AI_EDGE_DEBOUNCE 帧才确认。） */
-    int conf_sig[AI_MAX_DET];
-    int conf_n   = -1;
-    int cand_sig[AI_MAX_DET];
-    int cand_n   = -1;
-    int cand_cnt = 0;
+    /* 去抖状态在文件作用域（g_conf_sig 那一组）：换模型时 model_tick 要把它们
+     * 清零，局部变量它够不着。下面直接用全局名，不再绕一层别名。 */
 
     /* ═══════════ 外层：设备生命周期（拔插自愈） ═══════════ */
     while (g_running)
@@ -499,12 +762,18 @@ int main(int argc, char **argv)
                 break;
             }
 
-            int n = ai_engine_infer(eng, input, dets, AI_MAX_DET);
+            /* 换模型要在这里也看一眼：取帧是主循环，绝大多数时间都在这条路径上 */
+            model_tick((long long)now_ms());
+            if (g_eng == NULL)
+            {
+                continue; /* 理论上不会（换模型不会把引擎置空），防御一下 */
+            }
+            int n = ai_engine_infer(g_eng, input, dets, AI_MAX_DET);
             if (n < 0)
             {
                 /* 推理失败通常是 NPU/runtime 层面的问题，不是单帧的偶发 ——
                  * 这里不主动退出，交给守护进程的熔断判断；但一定要记下来。 */
-                log_error("推理失败：%s", ai_engine_lastError(eng));
+                log_error("推理失败：%s", ai_engine_lastError(g_eng));
                 continue;
             }
             stats_frames++;
@@ -527,31 +796,31 @@ int main(int argc, char **argv)
             int sig_n = det_signature(dets, n, sig, AI_MAX_DET);
             long long frame_now = (long long)now_ms();
 
-            if (sig_equal(sig, sig_n, conf_sig, conf_n))
+            if (sig_equal(sig, sig_n, g_conf_sig, g_conf_n))
             {
-                cand_cnt = 0;          /* 还是已确认的状态，候选清零 */
+                g_cand_cnt = 0;          /* 还是已确认的状态，候选清零 */
             }
-            else if (sig_equal(sig, sig_n, cand_sig, cand_n))
+            else if (sig_equal(sig, sig_n, g_cand_sig, g_cand_n))
             {
                 /* 候选状态又成立了一帧 —— 连续够久才认 */
-                if (++cand_cnt >= AI_EDGE_DEBOUNCE)
+                if (++g_cand_cnt >= AI_EDGE_DEBOUNCE)
                 {
                     char kv[192];
-                    class_kv(eng, sig, sig_n, dets, n, kv, (int)sizeof(kv));
-                    log_edge(cap, eng, dets, n, sig_n);
+                    class_kv(g_eng, sig, sig_n, dets, n, kv, (int)sizeof(kv));
+                    log_edge(cap, g_eng, dets, n, sig_n);
                     /* 去抖确认后的状态变化 → 报给 app（它再做"只把结论上云"） */
                     link_publish(frame_now, 1, 1, kv);
-                    memcpy(conf_sig, sig, sizeof(int) * sig_n);
-                    conf_n   = sig_n;
-                    cand_cnt = 0;
+                    memcpy(g_conf_sig, sig, sizeof(int) * sig_n);
+                    g_conf_n   = sig_n;
+                    g_cand_cnt = 0;
                 }
             }
             else
             {
                 /* 换了一个新的候选状态，重新计数 */
-                memcpy(cand_sig, sig, sizeof(int) * sig_n);
-                cand_n   = sig_n;
-                cand_cnt = 1;
+                memcpy(g_cand_sig, sig, sizeof(int) * sig_n);
+                g_cand_n   = sig_n;
+                g_cand_cnt = 1;
             }
 
             /* ── 周期帧率日志 ──
@@ -569,14 +838,14 @@ int main(int argc, char **argv)
                  * 「一直检测到」和「AI 进程已经死了」。
                  * 这就是方案 §六 说的「持续有目标时不报，另加低频心跳」。 */
                 char cur[160] = "无目标";
-                if (conf_n > 0)
+                if (g_conf_n > 0)
                 {
                     int off = 0;
                     cur[0] = '\0';
-                    for (int i = 0; i < conf_n && off < (int)sizeof(cur) - 24; i++)
+                    for (int i = 0; i < g_conf_n && off < (int)sizeof(cur) - 24; i++)
                     {
                         off += snprintf(cur + off, sizeof(cur) - (size_t)off, "%s ",
-                                        ai_engine_className(eng, conf_sig[i]));
+                                        ai_engine_className(g_eng, g_conf_sig[i]));
                     }
                 }
 
@@ -598,7 +867,7 @@ int main(int argc, char **argv)
                  */
                 {
                     char kv[192];
-                    class_kv(eng, conf_sig, conf_n, dets, n, kv, (int)sizeof(kv));
+                    class_kv(g_eng, g_conf_sig, g_conf_n, dets, n, kv, (int)sizeof(kv));
                     link_publish((long long)now, 0, 1, kv);
                 }
 
@@ -619,7 +888,8 @@ int main(int argc, char **argv)
        但顺序上"停止对外说话"本来就该在"拆掉内部状态"之前 */
     ai_link_close(g_link);
     g_link = NULL;
-    ai_engine_free(eng);
+    ai_engine_free(g_eng);
+    ai_engine_free(g_pending_eng);
     log_info("视觉推理进程退出");
     return 0;
 }
