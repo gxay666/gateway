@@ -12,6 +12,7 @@ app_modbus := app/app_modbus.h app/app_modbus.c
 app_fusion := app/app_fusion.h app/app_fusion.c
 app_vision := app/app_vision.h app/app_vision.c
 app_rules := app/app_rules.h app/app_rules.c
+app_model := app/app_model.h app/app_model.c
 model_store := OTA/model_store.h OTA/model_store.c
 model_ota := OTA/model_ota.h OTA/model_ota.c
 ota_http:= OTA/ota_http.c OTA/ota_http.h
@@ -87,7 +88,8 @@ LLIBS := -lpaho-mqtt3c -lcurl -lcrypto -lpthread -lrt
 # （app_uart_test / app_device_pty_test），但不再进主二进制 —— 否则会出现
 # 「两个协议实现都被编进来，到底哪个在跑」这种没必要的困惑。
 OBJS := $(app_common) $(log) $(json) $(app_message) $(app_mqtt) $(app_buffer) \
-$(app_pool) $(app_device) $(app_modbus) $(app_fusion) $(app_vision) $(app_rules) $(app_serial) $(app_runner) \
+$(app_pool) $(app_device) $(app_modbus) $(app_fusion) $(app_vision) $(app_rules) $(app_model) \
+$(model_store) $(model_ota) $(app_serial) $(app_runner) \
 $(ota_http) $(ota_version) $(daemon_sub_process) $(daemon_runner)
 
 SRCS := main.c $(OBJS)
@@ -327,7 +329,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
         app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub model_store_test model_ota_test
+        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub model_store_test model_ota_test app_model_test
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
@@ -366,6 +368,16 @@ model_ota_test: Test/model_ota_test.c $(model_ota) $(model_store) $(json) $(log)
 	./$@
 	-rm $@
 
+# ── 模型 OTA 控制面入口的脱机单测（阶段 5）──────────────────────
+# 桩掉上行出口与 topic 注册，整条控制面就能在 PC 上跑：
+# 解析校验 / 版本门 / 在途互斥 / 邮箱 / 回执重试 / 结果转上行。
+app_model_test: Test/app_model_test.c $(app_model) $(model_ota) $(model_store) app/app_mqtt.h $(json) $(log) makefile
+	$(CC) $(CFLAGS) -DMODEL_STORE_DIR='"/tmp/gwmodel-app-test"' \
+	      -DMODEL_OTA_HOSTS='"127.0.0.1"' \
+	      $(filter %.c,$^) -o $@ -IThirdparty -Iapp -IOTA -lcurl -lcrypto -lpthread
+	./$@
+	-rm $@
+
 # ── 规则远程下发的脱机单测（阶段 4b）────────────────────────────
 # app_rules.c 自己不碰 socket/pthread（MQTT 只把字节递进来），
 # 所以桩掉「上行出口」和「topic 注册」就能把整条控制面跑一遍：
@@ -382,11 +394,12 @@ app_rules_test: Test/app_rules_test.c $(app_rules) $(app_fusion) $(json) $(log) 
 # 不链接真实的 app_device/app_modbus/app_mqtt（那会拖进串口、线程池、网络）。
 # -DVISION_TICK_MS=20 把判定周期压到 20ms，整个用例集秒级跑完；
 # -DGATEWAY_VISION_SOCK 指到 /tmp，别去动 /run（那是板端部署路径）。
-app_vision_ipc_test: Test/app_vision_ipc_test.c $(app_vision) $(app_fusion) $(app_rules) $(json) $(log) makefile
+app_vision_ipc_test: Test/app_vision_ipc_test.c $(app_vision) $(app_fusion) $(app_rules) $(app_model) $(model_store) $(model_ota) $(json) $(log) makefile
 	$(CC) $(CFLAGS) -DVISION_TICK_MS=20 \
 	      -DGATEWAY_VISION_SOCK='"/tmp/gwvision-test.sock"' \
 	      -DGATEWAY_RULES_FILE='"/tmp/gwrules-ipc-test.json"' \
-	      $(filter %.c,$^) -o $@ -IThirdparty -Iapp -lpthread
+	      -DMODEL_STORE_DIR='"/tmp/gwmodel-ipc-test"' \
+	      $(filter %.c,$^) -o $@ -IThirdparty -Iapp -IOTA -lpthread -lcurl -lcrypto
 	./$@
 	-rm $@
 

@@ -33,6 +33,16 @@
 #ifndef TOPIC_RULES
 #define TOPIC_RULES TOPIC_PULL "/rules"
 #endif
+/*
+ * 控制面下行（阶段 5）：云端往这里发**模型更新命令**。
+ *
+ * 注意这条主题上跑的是**命令**，不是模型本身 —— 7.6 MB 的文件走 HTTP，
+ * 这条只承载 url + sha256 + 标签（约 1 KB）。"控制面下命令、大文件走 HTTP、
+ * 结果用结论里的 m= 哈希确认"，三者分工不同但拼成一条闭环。
+ */
+#ifndef TOPIC_MODEL
+#define TOPIC_MODEL TOPIC_PULL "/model"
+#endif
 #ifndef TOPIC_PUSH
 #define TOPIC_PUSH "gateway_to_remote" // 发送消息的主题
 #endif

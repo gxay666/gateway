@@ -7,6 +7,7 @@
 #include "app_device.h"
 #include "app_mqtt.h"
 #include "app_rules.h"
+#include "app_model.h"
 #include "log/log.h"
 
 #include <errno.h>
@@ -524,6 +525,10 @@ static void *vision_thread(void *arg)
          * 换表发生在这里，而读表（app_fusion_decide）也在这一条线程上。
          */
         app_rules_poll(now_ms);
+
+        /* 模型 OTA 的控制面（阶段 5）—— 同样是"只有一个执行者"，
+         * 命令的校验/版本门/落盘都在这一条线程上，所以不需要锁。 */
+        app_model_poll(now_ms);
 
         fusion_publish(now_ms);
         vision_publish(now_ms);

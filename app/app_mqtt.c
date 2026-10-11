@@ -306,6 +306,12 @@ static int mqtt_connect_and_subscribe(void)
         log_error("订阅规则主题 %s 失败（数据面不受影响，但规则下发收不到）",
                   TOPIC_RULES);
     }
+    /* 模型主题同理：它也是配置通道，收不到只影响"换模型"这一件事 */
+    if (MQTTClient_subscribe(client, TOPIC_MODEL, QOS) != MQTTCLIENT_SUCCESS)
+    {
+        log_error("订阅模型主题 %s 失败（数据面不受影响，但模型下发收不到）",
+                  TOPIC_MODEL);
+    }
     return 0;
 }
 

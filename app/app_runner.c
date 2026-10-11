@@ -4,6 +4,7 @@
 #include "app_modbus.h"
 #include "app_pool.h"
 #include "app_rules.h"
+#include "app_model.h"
 #include "app_vision.h"
 #include "app_mqtt.h"
 #include "log/log.h"
@@ -99,6 +100,14 @@ int app_runner_run()
     if (app_rules_init() != 0)
     {
         log_error("规则主题注册失败：云端下发不了规则（判定按出厂表走）");
+    }
+    /*
+     * 模型 OTA 的控制面入口（阶段 5）。与 app_rules 同理放在这里：
+     * 判定线程还没起，注册无并发；命令的排空归判定线程。
+     */
+    if (app_model_init() != 0)
+    {
+        log_error("模型主题注册失败：云端下发不了模型（视觉按当前模型继续跑）");
     }
 
     /*
