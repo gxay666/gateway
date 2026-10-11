@@ -3,6 +3,7 @@
 #include "stdlib.h"
 #include "app_modbus.h"
 #include "app_pool.h"
+#include "app_rules.h"
 #include "app_vision.h"
 #include "app_mqtt.h"
 #include "log/log.h"
@@ -86,6 +87,20 @@ int app_runner_run()
         log_error("设备启动失败: %s", DEVICE_FILE);
         return -1;
     }
+    /*
+     * 控制面：加载持久化规则 + 注册规则主题的处理器（阶段 4b）。
+     *
+     * 位置有讲究 —— **必须在 app_vision_start() 之前**：
+     *   1. 此刻判定线程还不存在，这次换表因此没有任何并发（见 app_rules.h 的线程模型）
+     *   2. 规则在第一条融合结论产出之前就已就位，重启后不会先按出厂表误报一条
+     * 放在 app_device_start() 之后是因为那时数据面处理器已经注册好，
+     * 两个下行主题各自有人管，顺序读起来也更顺。
+     */
+    if (app_rules_init() != 0)
+    {
+        log_error("规则主题注册失败：云端下发不了规则（判定按出厂表走）");
+    }
+
     /*
      * 视觉结论接入 + 融合判断（阶段 4）。
      *

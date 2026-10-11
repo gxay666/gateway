@@ -6,6 +6,7 @@
 #include "app_common.h"
 #include "app_device.h"
 #include "app_mqtt.h"
+#include "app_rules.h"
 #include "log/log.h"
 
 #include <errno.h>
@@ -513,6 +514,16 @@ static void *vision_thread(void *arg)
             }
             g_last_mqtt_conn = conn;
         }
+
+        /*
+         * 控制面（规则）—— 必须在 fusion_publish **之前**：
+         * 同一个 tick 里刚下发的规则，这一轮判定就该按新表走，
+         * 否则"云端改规则 → 结论翻转"会多延迟一个 tick（演示时看得出来）。
+         *
+         * 这一行也是"规则表只有一个执行者"的全部秘密：
+         * 换表发生在这里，而读表（app_fusion_decide）也在这一条线程上。
+         */
+        app_rules_poll(now_ms);
 
         fusion_publish(now_ms);
         vision_publish(now_ms);

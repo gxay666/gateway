@@ -11,6 +11,7 @@ app_uart := app/app_uart.h app/app_uart.c
 app_modbus := app/app_modbus.h app/app_modbus.c
 app_fusion := app/app_fusion.h app/app_fusion.c
 app_vision := app/app_vision.h app/app_vision.c
+app_rules := app/app_rules.h app/app_rules.c
 ota_http:= OTA/ota_http.c OTA/ota_http.h
 ota_version:= OTA/ota_version.c OTA/ota_version.h
 
@@ -63,6 +64,18 @@ VISION_DEF  := -DGATEWAY_VISION_SOCK='"$(VISION_SOCK)"'
 # 接真从站就不带这个参数（默认 /dev/ttyS3）。
 DEVICE_FILE ?= /dev/ttyS3
 DEVICE_DEF  := -DDEVICE_FILE='"$(DEVICE_FILE)"'
+
+# ── 规则持久化文件路径：同理，单一来源 ────────────────────────────
+# 默认 /root（持久数据在 SD 卡上；/var/log 是 zram 不能放高频写）。
+# 板端不用 root 做端到端验证、或 PC 上跑 gateway-pc 时覆盖掉：
+#     make gateway-pc RULES_FILE=/tmp/gateway-rules.json
+RULES_FILE ?= /root/gateway-rules.json
+RULES_DEF  := -DGATEWAY_RULES_FILE='"$(RULES_FILE)"'
+# PC 自测版另给一个默认：PC 上通常不是 root，写 /root 会失败 ——
+# 而"落盘失败就不换表"是这套设计的有意行为，于是现场表现是
+# 「规则下发永远被拒」，看起来像功能坏了。指到 /tmp 才是可跑的默认。
+RULES_FILE_PC ?= /tmp/gateway-rules.json
+RULES_DEF_PC  := -DGATEWAY_RULES_FILE='"$(RULES_FILE_PC)"'
 # -lpthread / -lrt：老 glibc（<2.34，如 Debian 11、Ubuntu 20.04）里 pthread 和
 # 消息队列是独立的库，不显式链接会报 undefined reference to pthread_create / mq_open。
 # 新 glibc 已合并进 libc，加上也无害。
@@ -72,7 +85,7 @@ LLIBS := -lpaho-mqtt3c -lcurl -lcrypto -lpthread -lrt
 # （app_uart_test / app_device_pty_test），但不再进主二进制 —— 否则会出现
 # 「两个协议实现都被编进来，到底哪个在跑」这种没必要的困惑。
 OBJS := $(app_common) $(log) $(json) $(app_message) $(app_mqtt) $(app_buffer) \
-$(app_pool) $(app_device) $(app_modbus) $(app_fusion) $(app_vision) $(app_serial) $(app_runner) \
+$(app_pool) $(app_device) $(app_modbus) $(app_fusion) $(app_vision) $(app_rules) $(app_serial) $(app_runner) \
 $(ota_http) $(ota_version) $(daemon_sub_process) $(daemon_runner)
 
 SRCS := main.c $(OBJS)
@@ -225,7 +238,7 @@ app_pool_edge_test: Test/app_pool_edge_test.c $(app_pool) $(log)
 # 少了这一条，改了下面这些 -D 宏或 CFLAGS 之后 make 会说「已是最新」，
 # 你跑的还是旧二进制 —— 而且新加的宏在 strings 里查不到，极难往这上面想。
 gateway: $(SRCS) makefile
-	$(CC) $(CFLAGS) $(VISION_DEF) $(DEVICE_DEF) $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
+	$(CC) $(CFLAGS) $(VISION_DEF) $(DEVICE_DEF) $(RULES_DEF) $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
 
 # ── PC 自测版：设备路径指到一对 PTY 的从端，用假从站跑通全链路 ──
 # 不接 485 硬件、不接真从站，就能看到主站发请求 / 重试 / 解码 / 上报。
@@ -237,7 +250,7 @@ gateway: $(SRCS) makefile
 # 上行随后会报「发送消息到 MQTT 服务器失败」—— 那恰好证明帧已经走到了
 # app_mqtt_send，正是我们要看的。
 gateway-pc: $(SRCS) makefile
-	$(CC) $(CFLAGS) $(VISION_DEF) -DDEVICE_FILE='"/tmp/ttyGW"' -DADDRESS='"tcp://127.0.0.1:9"' \
+	$(CC) $(CFLAGS) $(VISION_DEF) $(RULES_DEF_PC) -DDEVICE_FILE='"/tmp/ttyGW"' -DADDRESS='"tcp://127.0.0.1:9"' \
 	      $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
 
 # ── 交叉编译（香橙派 3B / aarch64）─────────────────────────────
@@ -255,7 +268,7 @@ cross-compile: $(SRCS)
 	  echo "✗ 找不到 sysroot: $(CROSS_ROOT)"; \
 	  echo "  先在板子上装好依赖，再从 PC 执行 rsync 拉取（见 docs/note.md）"; \
 	  exit 1; }
-	$(CROSS_CC) $(CROSS_FLAGS) $(VISION_DEF) $(DEVICE_DEF) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
+	$(CROSS_CC) $(CROSS_FLAGS) $(VISION_DEF) $(DEVICE_DEF) $(RULES_DEF) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
 	@file gateway-aarch64
 
 # ── 视觉推理进程（**独立可执行文件，不链进 gateway**）────────────────
@@ -312,7 +325,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
         app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_vision_ipc_test cloud_monitor
+        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
@@ -329,14 +342,26 @@ app_fusion_test: Test/app_fusion_test.c app/app_fusion.c app/app_fusion.h $(log)
 	./$@
 	-rm $@
 
+# ── 规则远程下发的脱机单测（阶段 4b）────────────────────────────
+# app_rules.c 自己不碰 socket/pthread（MQTT 只把字节递进来），
+# 所以桩掉「上行出口」和「topic 注册」就能把整条控制面跑一遍：
+# 解析/校验/版本门/落盘/换表/回执重试，全在 PC 上，不需要 broker。
+# -DGATEWAY_RULES_FILE 指到 /tmp：用例要真的读写文件（持久化是它的一半）。
+app_rules_test: Test/app_rules_test.c $(app_rules) $(app_fusion) $(json) $(log) makefile
+	$(CC) $(CFLAGS) -DGATEWAY_RULES_FILE='"/tmp/gwrules-test.json"' \
+	      $(filter %.c,$^) -o $@ -IThirdparty -Iapp
+	./$@
+	-rm $@
+
 # ── 视觉接入 + 融合判定的集成测试（阶段 4）───────────────────────
 # 假 ai（真实 Unix socket 通信）+ 桩上行/桩快照/注入时钟，
 # 不链接真实的 app_device/app_modbus/app_mqtt（那会拖进串口、线程池、网络）。
 # -DVISION_TICK_MS=20 把判定周期压到 20ms，整个用例集秒级跑完；
 # -DGATEWAY_VISION_SOCK 指到 /tmp，别去动 /run（那是板端部署路径）。
-app_vision_ipc_test: Test/app_vision_ipc_test.c $(app_vision) $(app_fusion) $(log) makefile
+app_vision_ipc_test: Test/app_vision_ipc_test.c $(app_vision) $(app_fusion) $(app_rules) $(json) $(log) makefile
 	$(CC) $(CFLAGS) -DVISION_TICK_MS=20 \
 	      -DGATEWAY_VISION_SOCK='"/tmp/gwvision-test.sock"' \
+	      -DGATEWAY_RULES_FILE='"/tmp/gwrules-ipc-test.json"' \
 	      $(filter %.c,$^) -o $@ -IThirdparty -Iapp -lpthread
 	./$@
 	-rm $@
