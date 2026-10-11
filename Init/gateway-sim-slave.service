@@ -1,0 +1,25 @@
+# 模拟 Modbus 从站（板端部署用）
+#
+# 为什么它是个服务：这个项目的从站一直是**模拟**的（不买 485 模块、不接真
+# 从站）。那就要求"真正工作"时它也在位 —— 否则网关开机拿不到数据，
+# 而且连续失败会触发守护进程的**整机熔断重启**（见 daemon_sub_process.c）。
+#
+# 温度控制（演示用）：
+#      echo 95 | sudo tee /run/gateway-sim/temp     # 立刻拉到 95°C（越限）
+#      sudo rm /run/gateway-sim/temp                # 交回剧本循环
+[Unit]
+Description=Gateway 模拟 Modbus 从站（PTY）
+Before=gateway.service
+After=network.target
+
+[Service]
+Type=simple
+RuntimeDirectory=gateway-sim
+RuntimeDirectoryMode=0755
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /usr/local/bin/sim_modbus_slave.py --device /run/gateway-sim/ttyGW
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

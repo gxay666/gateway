@@ -56,6 +56,13 @@ IPATHS := -IThirdparty -Iapp -IOTA -Idaemon -Iai
 #     make VISION_SOCK=/home/orangepi/stage4/vision.sock gateway gateway-ai
 VISION_SOCK ?= /run/gateway-vision.sock
 VISION_DEF  := -DGATEWAY_VISION_SOCK='"$(VISION_SOCK)"'
+
+# ── 串口设备路径：同理，单一来源 ──────────────────────────────────
+# 默认是真 UART。演示/部署时从站是**模拟**的（PTY 软链），这时：
+#     make gateway DEVICE_FILE=/run/gateway-sim/ttyGW
+# 接真从站就不带这个参数（默认 /dev/ttyS3）。
+DEVICE_FILE ?= /dev/ttyS3
+DEVICE_DEF  := -DDEVICE_FILE='"$(DEVICE_FILE)"'
 # -lpthread / -lrt：老 glibc（<2.34，如 Debian 11、Ubuntu 20.04）里 pthread 和
 # 消息队列是独立的库，不显式链接会报 undefined reference to pthread_create / mq_open。
 # 新 glibc 已合并进 libc，加上也无害。
@@ -218,7 +225,7 @@ app_pool_edge_test: Test/app_pool_edge_test.c $(app_pool) $(log)
 # 少了这一条，改了下面这些 -D 宏或 CFLAGS 之后 make 会说「已是最新」，
 # 你跑的还是旧二进制 —— 而且新加的宏在 strings 里查不到，极难往这上面想。
 gateway: $(SRCS) makefile
-	$(CC) $(CFLAGS) $(VISION_DEF) $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
+	$(CC) $(CFLAGS) $(VISION_DEF) $(DEVICE_DEF) $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
 
 # ── PC 自测版：设备路径指到一对 PTY 的从端，用假从站跑通全链路 ──
 # 不接 485 硬件、不接真从站，就能看到主站发请求 / 重试 / 解码 / 上报。
@@ -248,7 +255,7 @@ cross-compile: $(SRCS)
 	  echo "✗ 找不到 sysroot: $(CROSS_ROOT)"; \
 	  echo "  先在板子上装好依赖，再从 PC 执行 rsync 拉取（见 docs/note.md）"; \
 	  exit 1; }
-	$(CROSS_CC) $(CROSS_FLAGS) $(VISION_DEF) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
+	$(CROSS_CC) $(CROSS_FLAGS) $(VISION_DEF) $(DEVICE_DEF) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
 	@file gateway-aarch64
 
 # ── 视觉推理进程（**独立可执行文件，不链进 gateway**）────────────────
@@ -305,7 +312,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
         app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_vision_ipc_test
+        ai_letterbox_test daemon_sub_process_test ai_link_test app_fusion_test app_vision_ipc_test cloud_monitor
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
 	
@@ -333,3 +340,8 @@ app_vision_ipc_test: Test/app_vision_ipc_test.c $(app_vision) $(app_fusion) $(lo
 	      $(filter %.c,$^) -o $@ -IThirdparty -Iapp -lpthread
 	./$@
 	-rm $@
+
+# ── 云端视角：订阅上行并把 hex 解回结论（演示/验收用）──────────────
+# 回答"真正工作时是什么样"：云端订一个主题，只收到结论。
+cloud_monitor: Test/cloud_monitor.c $(json) makefile
+	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@ -IThirdparty -lpaho-mqtt3c
