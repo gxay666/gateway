@@ -26,9 +26,14 @@ char *app_common_charsToHexstr(char *chars, int chars_len);
 
 /**
  * @brief 十六进制字符串转为对应的字符数组
- * @param hex_str 十六进制字符串
- * @param chars_len 接收生成的字符数组长度的指针
- * @return char* 转换生成的字符数组
+ *
+ * ⚠️ **输入非法时返回 NULL**（旧版是"照转不误"：非 hex 字符解析失败时
+ *    把**未初始化的栈变量**写进结果，奇数长度则悄悄丢掉最后半个字节）。
+ *    下行的 id/msg 都经过这里，是**不可信输入**的入口 —— 调用方必须判空。
+ *
+ * @param hex_str   十六进制字符串（大小写皆可）
+ * @param chars_len 非空，成功时写入字节数
+ * @return 新分配的字符数组（调用方 free）；输入非法返回 NULL
  */
 char *app_common_hexstrToChars(char *hex_str, int *chars_len);
 

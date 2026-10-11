@@ -38,29 +38,68 @@ long app_common_getMonoTimeMs()
     return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/** 单个十六进制字符 → 数值；不是十六进制返回 -1 */
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+    return -1;
+}
+
 /**
  * @brief 十六进制字符串转换为对应的字符数组
- * @param hex_str 十六进制字符串
- * @param chars_len 接收字符数组长度的指针
- * @return char* 转换生生成的字符数组
+ *
+ * ⚠️ **输入是不可信的**（下行的 id/msg 都经这里），所以三条都必须拒：
+ *   · 非十六进制字符 —— 旧实现用 `sscanf(..., "%02X", &tmp)` 且**不看返回值**，
+ *     解析失败时 `tmp` 是**未初始化**的栈变量，直接写进结果数组。
+ *     更隐蔽的是 `"1z"`：`%02X` 会匹配上那个 `1` 并返回 1，
+ *     于是"校验通过"却只吃了一半。所以这里不用 sscanf，自己逐字符判。
+ *   · 奇数长度 —— 旧实现 `hex_len / 2` 把最后半个字节**悄悄丢掉**，
+ *     现场表现是"消息莫名短了一个字节"，而不是报错。
+ *   · NULL / 空指针。
+ *
+ * @param hex_str 十六进制字符串（大小写皆可）
+ * @param chars_len 非空，成功时写入字节数；失败时不保证被赋值
+ * @return 新分配的字符数组（调用方 free）；**输入非法返回 NULL**
  */
 char *app_common_hexstrToChars(char *hex_str, int *chars_len)
 {
-    int hex_len = strlen(hex_str);
-    *chars_len = hex_len / 2;
+    int hex_len;
+    int i;
+    char *chars;
 
-    char *chars = (char *)malloc(*chars_len + 1);
-    if (chars == NULL)
-        return NULL;
-
-    for (int i = 0; i < hex_len - 1; i += 2)
+    if (hex_str == NULL || chars_len == NULL)
     {
-        unsigned int tmp;
-        sscanf(hex_str + i, "%02X", &tmp);
-        chars[i / 2] = (char)tmp;
+        return NULL;
+    }
+    hex_len = (int)strlen(hex_str);
+    if ((hex_len % 2) != 0)
+    {
+        return NULL;
     }
 
-    chars[*chars_len] = '\0';
+    chars = (char *)malloc((size_t)(hex_len / 2) + 1);
+    if (chars == NULL)
+    {
+        return NULL;
+    }
+
+    for (i = 0; i < hex_len; i += 2)
+    {
+        int hi = hex_nibble(hex_str[i]);
+        int lo = hex_nibble(hex_str[i + 1]);
+
+        if (hi < 0 || lo < 0)
+        {
+            free(chars); /* 已经分配了就别漏出去 */
+            return NULL;
+        }
+        chars[i / 2] = (char)((hi << 4) | lo);
+    }
+
+    chars[hex_len / 2] = '\0';
+    *chars_len = hex_len / 2;
     return chars;
 }
 
