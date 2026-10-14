@@ -1024,6 +1024,59 @@ int model_store_markProven(void)
     return model_ptr_write("proven", "1");
 }
 
+int model_store_healUnproven(ModelVerifyFn verify, char *cmd_id, int ccap,
+                             int *err, char *detail, int dcap)
+{
+    char proven[8];
+    char prev[MODEL_STEM_MAX];
+    char cur[MODEL_STEM_MAX];
+    int rc;
+
+    if (err != NULL) { *err = MODEL_OK; }
+    if (detail != NULL && dcap > 0) { detail[0] = '\0'; }
+    if (cmd_id != NULL && ccap > 0) { cmd_id[0] = '\0'; }
+
+    /*
+     * ① **只认 proven == "0"**：那是 promote 专门写下的"缓刑进行中"。
+     *    文件不存在（老布局 / 干净板子）或内容是别的，都当"不在缓刑里"。
+     */
+    proven[0] = '\0';
+    if (model_ptr_read("proven", proven, (int)sizeof(proven)) != 0 ||
+        strcmp(proven, "0") != 0)
+    {
+        return 0;
+    }
+    /* ② 没有可回的上一版 → 继续用当前这个。**别把仅有的一版废掉**：
+     *    回滚到这里只会得到"什么都没有"，比"用一个可疑的模型"更糟。 */
+    if (model_ptr_read("previous", prev, (int)sizeof(prev)) != 0)
+    {
+        log_warn("缓刑未满但 `previous` 不存在，继续使用当前模型（没有可回滚的版本）");
+        return 0;
+    }
+    /* ③ cmd_id 取自**正在被换下的那个模型**的元数据 —— 云端据此把
+     *    「你推的那条命令自动回滚了」对上是哪一条，而不是收到一个无主的回执。 */
+    if (model_ptr_read("active", cur, (int)sizeof(cur)) == 0 &&
+        cmd_id != NULL && ccap > 0)
+    {
+        ModelMeta m;
+
+        if (model_meta_read(cur, &m, NULL) == 0)
+        {
+            snprintf(cmd_id, (size_t)ccap, "%s", m.cmd_id);
+        }
+    }
+    /* ④ 真的回滚（内部**先验证目标再换** —— 与手动回滚同一条纪律） */
+    rc = model_store_rollback(verify, err, detail, dcap);
+    if (rc != 0)
+    {
+        log_error("启动自愈回滚失败：%s", model_errName((err != NULL) ? *err : MODEL_OK));
+        return -1;
+    }
+    log_error("模型 %s 没跑满缓刑期就重启了（疑似「能加载但跑不住」），已自动回滚到 %s",
+              (cur[0] != '\0') ? cur : "(无)", prev);
+    return 1;
+}
+
 /* ══════════════════════════════════════════════════════════════
  *  结果文件（dl_result / apply_result）
  * ══════════════════════════════════════════════════════════════ */

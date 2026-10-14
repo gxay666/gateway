@@ -617,6 +617,39 @@ int main(int argc, char **argv)
     {
         log_warn("模型槽迁移失败，本次按编译期默认路径加载");
     }
+
+    /*
+     * 阶段 5：**启动自愈** —— 上一次切换的模型没跑满缓刑期就重启了，
+     * 说明它多半属于"能加载、跑不住"的那一类，先退回上一版
+     * （见 model_store.h 的「不会变砖的四条腿」第 ④ 条：转正那一半是 markProven，
+     *   这一半就是这里 —— 少了它，坏模型会在每次重启后被反复加载）。
+     *
+     * 必须在 resolve 之前：回滚会改写 active，路径要跟着新的走。
+     * 显式给了模型路径（argv，调试用）时不插手 —— 那次运行压根不看槽。
+     */
+    if (argv_model == NULL)
+    {
+        char heal_id[MODEL_CMD_ID_MAX] = "";
+        char heal_detail[256];
+        int heal_err = MODEL_OK;
+        int heal_rc = model_store_healUnproven(model_verify_cb, heal_id,
+                                               (int)sizeof(heal_id), &heal_err,
+                                               heal_detail, (int)sizeof(heal_detail));
+
+        if (heal_rc > 0)
+        {
+            /* 这次回滚是**自发的**，不写结果文件云端就永远不知道 ——
+             * 而"你推的那个模型被自动退回了"恰恰是运维最需要看见的一条。 */
+            model_result_write("apply_result.json", heal_id, "auto_rolled_back",
+                               "probation_failed", heal_detail);
+            if (g_pending_eng != NULL)
+            {
+                ai_engine_free(g_pending_eng); /* 下面按新的 active 重新加载 */
+                g_pending_eng = NULL;
+            }
+        }
+    }
+
     resolve_model_paths(argv_model, argv_labels);
     log_info("模型路径：%s（标签 %s）", g_model_path,
              (g_labels_path[0] != '\0') ? g_labels_path : "(无)");

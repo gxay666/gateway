@@ -49,7 +49,8 @@
  *      进程搞死 —— 守护进程对 gateway-ai 是 `reboot_on_failure=0`，于是每 2 秒
  *      拉起一次、又加载同一个坏模型，**视觉永久死亡，现场只有一行节流日志**。
  *      所以有 `proven` 缓刑：切换后置 0，跑满缓刑期才置 1；
- *      启动时若 `active` 未 proven 且 `previous` 存在 → 自动回滚。
+ *      启动时若 `active` 未转正（`proven == "0"`）且 `previous` 存在 → 自动回滚。
+ *      这半截由 `model_store_healUnproven()` 做，**在 AI 进程启动时、加载模型之前调用**。
  */
 #ifndef __MODEL_STORE_H
 #define __MODEL_STORE_H
@@ -309,6 +310,28 @@ int model_cmdId_read(const char *leaf, char *id, int cap);
 
 /** 缓刑期跑满：把 proven 置 1。@return 0 成功 */
 int model_store_markProven(void);
+
+/**
+ * 启动自愈：**上次切换的模型没跑满缓刑期就重启了** → 回滚到上一版。
+ *
+ * 与 `markProven` 是同一条设计的上下两截：那一截负责"跑满了就转正"，
+ * 这一截负责"没跑满就退回去"。缺了这一截，"能加载 ≠ 能用"那条防线是**假的**——
+ * 一个 `rknn_init` 能过、`rknn_run` 会死进程的模型被推上来之后，
+ * 守护进程对 `gateway-ai` 是 `reboot_on_failure=0`（可选子系统，不计熔断），
+ * 于是每 2 秒被试着重启一次、每次又加载同一个坏模型：视觉永久死亡，
+ * 而现场只有一行节流日志。
+ *
+ * 判定**只认 `proven == "0"`** 这一种状态（那是 `promote` 专门写下的"缓刑进行中"）：
+ *   · 指针文件不存在 / 内容是别的 → 不在缓刑里（老布局、干净板子、迁移出来的），不动；
+ *   · `previous` 不存在 → **不回滚**：宁可继续用可疑的 active，也不能把仅有的一版废掉。
+ *
+ * @param verify  验证回调（回滚目标**也要先验证**，与 rollback 同一条纪律）
+ * @param cmd_id  出参：被回滚掉那个模型的 cmd_id（取自它的元数据），
+ *                让云端能把这条回执对上自己当初推的那条命令
+ * @return 1 = 执行了回滚；0 = 不需要；-1 = 该回滚但失败了（*err 有效）
+ */
+int model_store_healUnproven(ModelVerifyFn verify, char *cmd_id, int ccap,
+                             int *err, char *detail, int dcap);
 
 #ifdef __cplusplus
 }

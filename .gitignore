@@ -28,8 +28,9 @@ Test/io/love2.txt
 # 注意 /gateway 不会匹配 /gateway-ai —— gitignore 是整名匹配，得单独写
 /gateway-ai
 /gateway-ai-aarch64
-# 云端视角工具（make cloud_monitor / make rules_pub）
+# 云端视角工具（make cloud_monitor / make rules_pub / make model_pub）
 /cloud_monitor
 /rules_pub
+/model_pub
 # ai 目标的中间产物（make gateway-ai）
 /build/

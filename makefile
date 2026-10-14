@@ -81,6 +81,16 @@ MODEL_HOSTS    ?= 192.168.63.181
 MODEL_DEF      := -DMODEL_STORE_DIR='"$(MODEL_DIR)"'
 MODEL_HOST_DEF := -DMODEL_OTA_HOSTS='"$(MODEL_HOSTS)"'
 
+# ── 视觉进程的**兜底**模型 / 标签路径 ─────────────────────────────
+# ⚠️ 这不是"换模型的手段" —— 换模型走模型槽（云端下发，见 §4.8）。
+#    它只在"槽里还没有模型"时生效：干净板子、首次迁移之前。
+#    默认值留在 ai/ai_main.cpp 的 `#if !defined` 里（单一来源），
+#    所以这里**只有命令行显式给了才 -D**：
+#        make gateway-ai AI_MODEL_DEFAULT=/root/models/xxx.rknn
+#    （以前这里不接这个变量，于是照文档写的那条命令是**静默无效**的。）
+AI_MODEL_DEF := $(if $(AI_MODEL_DEFAULT),-DAI_MODEL_DEFAULT='"$(AI_MODEL_DEFAULT)"') \
+                $(if $(AI_LABELS_DEFAULT),-DAI_LABELS_DEFAULT='"$(AI_LABELS_DEFAULT)"')
+
 RULES_FILE ?= /root/gateway-rules.json
 RULES_DEF  := -DGATEWAY_RULES_FILE='"$(RULES_FILE)"'
 # PC 自测版另给一个默认：PC 上通常不是 root，写 /root 会失败 ——
@@ -316,16 +326,22 @@ $(ai_log_o): Thirdparty/log/log.c Thirdparty/log/log.h makefile
 model_store_o := $(AI_BUILD)/model_store.o
 cjson_o       := $(AI_BUILD)/cjson.o
 
+# ⚠️ 这个 .o 必须和 gateway-ai 拿到**同一个** $(MODEL_DEF)：模型目录是在
+#    model_store.c 里编译进去的，少给它就等于 AI 进程去默认目录找模型、
+#    而 app 那边用的是覆盖后的目录 —— 现场是"路径解析全空、加载一直失败"，
+#    且 `make gateway-ai MODEL_DIR=...` 看起来完全正常（2026-10-14 实测踩到）。
+# ⚠️ 另外 MODEL_DIR 是命令行变量、不是文件依赖：改了它 make **不会**重编 .o，
+#    要手动 `rm -f build/model_store.o`（同"覆盖头不是 make 依赖"那个坑）。
 $(model_store_o): OTA/model_store.c OTA/model_store.h makefile
 	@mkdir -p $(AI_BUILD)
-	$(CC) -O2 -g -Wall -c $< -o $@ -IThirdparty -IOTA
+	$(CC) -O2 -g -Wall -c $< -o $@ -IThirdparty -IOTA $(MODEL_DEF)
 
 $(cjson_o): Thirdparty/cJSON/cJSON.c Thirdparty/cJSON/cJSON.h makefile
 	@mkdir -p $(AI_BUILD)
 	$(CC) -O2 -g -Wall -c $< -o $@ -IThirdparty
 
 gateway-ai: $(ai_src) $(ai_hdr) $(ai_log_o) $(model_store_o) $(cjson_o) makefile
-	$(CXX) $(AI_FLAGS) $(AI_INC) $(VISION_DEF) $(MODEL_DEF) $(filter %.cpp,$^) \
+	$(CXX) $(AI_FLAGS) $(AI_INC) $(VISION_DEF) $(MODEL_DEF) $(AI_MODEL_DEF) $(filter %.cpp,$^) \
 	       $(ai_log_o) $(model_store_o) $(cjson_o) -o $@ \
 	       $(IPATHS) $(AI_LIBS) $(AI_LIBPATH) -lcrypto
 
@@ -345,6 +361,7 @@ gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
 	$(CROSS_CC) --sysroot=$(CROSS_ROOT) -O2 -g -Wall -c Thirdparty/log/log.c \
 	            -o $(AI_BUILD)/ai_log_aarch64.o -IThirdparty
 	$(CROSS_CXX) --sysroot=$(CROSS_ROOT) $(AI_FLAGS) $(AI_INC) $(VISION_DEF) \
+	             $(MODEL_DEF) $(AI_MODEL_DEF) \
 	             $(filter %.cpp,$^) $(AI_BUILD)/ai_log_aarch64.o -o $@ \
 	             $(IPATHS) $(AI_LIBS) $(CROSS_LD) $(AI_LIBPATH)
 	@file $@
