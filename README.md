@@ -46,23 +46,112 @@ OTA 闭环、看门狗、规则与模型的控制面全部手写。当前版本 
 
 ## 2. 系统架构
 
-### 2.1 进程结构
+### 2.1 进程与线程全景
 
-主业务是个多角色可执行文件 `/usr/bin/gateway`；**视觉推理是独立的可执行文件
-`/usr/bin/gateway-ai`**（理由见下）——两者都由守护进程统一拉起：
+主业务是个多角色可执行文件 `/usr/bin/gateway`（`argv[1]` 决定扮演
+daemon / app / update / ota / version）；**视觉推理是独立的可执行文件
+`/usr/bin/gateway-ai`**（理由见本节末）。
+
+整机 **4 个进程、自己创建 12 条线程**（`app` 独占 9 条，另加 libpaho 的收包线程）。
+下面这张图**一直展开到线程**——每一行就是一条线程：
 
 ```
-gateway daemon ──fork/exec──┬── gateway app       主业务：Modbus 轮询 + 融合判断 + MQTT
-   （守护进程）              ├── gateway update    OTA 常驻：每 24 小时检查一次更新
-      │                      └── gateway-ai        视觉：V4L2 取帧 → NPU 推理 → 结论
-      │                                                 （独立文件，不共享任何动态库）
-      └─ 子进程异常退出 → 立即拉起；app 与 update 累计 11 次就 reboot 整机
-         （**只有 gateway-ai 不计** —— 它是可选子系统：模型没部署、runtime 缺失
-           这类问题重启一万次也不会好，却会把 Modbus 主链路一起拖死）
-
-gateway-sim-slave.service ── 模拟 Modbus 从站（PTY）
-   └─ /run/gateway-sim/ttyGW（演示/无硬件时替代真从站；开机自启，先于网关启动）
+systemd ─▶ Init/S99gateway ─▶ start-stop-daemon ─▶ /usr/bin/gateway daemon
+                                                          │
+══ ① gateway daemon ────────────────────────────────────┴──────────────────────────
+   main ─ 每 2 秒巡检一轮
+          waitpid(WNOHANG)：活着跳过 / 挂了立刻 fork+execve 拉起
+          累计失败 11 次 → reboot()     ※ 只对 ② ③ 生效；④ 起不来不计入失败次数
+    │
+    └─ fork+execve ─┬─ ② gateway app ──────── 线程 9（+ libpaho 收包线程 1）───────
+                    │   ├─ main            各模块 init 完 sleep(1)，只收 SIGTERM / SIGINT
+                    │   ├─ 读线程          poll(10ms)→read→分帧→up_buffer
+                    │   │                  poll 超时 → on_idle → Modbus 主站状态机
+                    │   ├─ 线程池 ×5        mq_receive → send_task_func / write_task_func
+                    │   ├─ MQTT 重连线程    退避 connect + subscribe ×3，断线自愈
+                    │   ├─ 判定线程         200ms tick：融合判定 + 换规则表 + 模型回执
+                    │   └─ paho 收包线程    收下行 → 有界邮箱（锁内只 memcpy）
+                    │
+                    ├─ ③ gateway update ─── 线程 1 ────────────────────────────────
+                    │   main              每 2 秒认领模型任务 + 每 24 小时查固件 OTA
+                    │                     只读 pending.json、只写 candidate，**永不写 active**
+                    │
+                    └─ ④ gateway-ai ─────── 线程 1 ────────────────────────────────
+                        main              V4L2 取帧 → NPU 推理 → 4 帧去抖 → 发结论
+                                          模型加载失败只退避重试，**永不退出**
+════════════════════════════════════════════════════════════════════════════════════
+gateway-sim-slave.service ── 模拟 Modbus 从站（PTY），**不归守护进程管**
+   由 systemd 直接拉起（Before=gateway.service），必须先于网关就绪 ——
+   否则 device 打不开，app 起不来会计入熔断，把板子送进重启循环
 ```
+
+**这 12 条线程之间的边**（谁把数据交给谁、以及靠什么保证）——左边是入口，右边是出口：
+
+```
+  /dev/ttyS3 ──read──▶ 读线程 ──up_buffer──▶ ┌───────────────────┐
+                         │                   │                   │──▶ MQTT 上行 ──▶ broker
+                         │ 采集快照           │     线程池 ×5      │
+                         │（g_snap_mtx）      │ （唯一的上行出口）  │──▶ 串口下行 ──▶ /dev/ttyS3
+                         ▼                   │                   │
+                      判定线程 ──up_buffer──▶ │                   │
+                         ▲                   └─────────▲─────────┘
+                         │                             │ down_buffer
+                         │ 有界邮箱                     │
+                    paho 收包线程 ────────────────────┘
+                         ▲
+                         │ MQTT 下行 remote_to_gateway、/rules、/model
+
+    ④ gateway-ai ──AF_UNIX SOCK_SEQPACKET──▶ 判定线程
+                   /run/gateway-vision.sock
+```
+
+三条边值得单独点出来，它们回答了"为什么这样切线程"：
+
+- **判定线程的全部上行（conn 4/5/6/7）也是拐回「线程池 ×5」出去的** ——
+  经 `app_device_sendUpFrame` → `up_buffer` → 线程池 → 同一个 MQTT 连接。
+  所以视觉、融合、两种回执和 Modbus 数据**走的是同一条上行链路**，
+  不存在"给 AI 单开一条 TCP"的第二套重连/退避逻辑。
+- **判定线程读两个数据源**（`g_snap_mtx` 保护的采集快照 + ④ 的视觉状态）在
+  **同一段代码里**完成 —— "视觉说有人 + 温度越高"这个关联判断不会被两个线程各判一半而撕裂。
+- **读线程和 worker 之间只有两条边**：`up_buffer` 交数据、`Device.bus_lock` 抢总线。
+  Modbus 主站状态机住在读线程的 `on_idle` 里，所以它整个模块零锁。
+
+**② gateway app 的 9 条线程** —— 每一条都能回答"谁阻塞在哪、被谁唤醒"：
+
+| 线程 | 创建于 | 干什么 | 阻塞在 | 被谁唤醒 |
+|---|---|---|---|---|
+| main | [main.c](main.c) → `app_runner_run` | 各模块 init 完就空转，只负责收终止信号 | `sleep(1)` | SIGTERM / SIGINT |
+| 读线程 | [app_device.c:557](app/app_device.c#L557) | `poll`→`read`→`post_read` 分帧→`up_buffer`；**poll 超时时回调 `on_idle`，Modbus 主站状态机就住在里面** | `poll(fd, 10ms)` | 串口有数据 / tick 超时 |
+| 线程池 ×5 | [app_pool.c:110](app/app_pool.c#L110) | `mq_receive` 取任务执行：`send_task_func`（上行→MQTT）/ `write_task_func`（下行→串口） | `mq_receive` | `/app_pool_mq` 有新任务 |
+| MQTT 重连线程 | [app_mqtt.c:436](app/app_mqtt.c#L436) | 退避 `connect` + 订阅 3 个下行主题，断线自愈 | 退避 `sleep` | 退避到期 / `mqtt_stop` |
+| 判定线程 | [app_vision.c:631](app/app_vision.c#L631) | 收视觉结论 → 换规则表 → 处理模型命令 → 融合判定 → 上行 conn_type 4/5/6/7 | `poll(200ms)` | 视觉结论到达 / 200ms tick |
+| paho 接收线程 | libpaho 内部 | 收 MQTT 包 → 回调里**只 memcpy 进邮箱**，决定留给判定线程做 | `select` | broker 有包 |
+
+③ 和 ④ 之所以都是单线程，和 ② 里"判定线程一个 tick 干完所有决定"是同一条纪律：
+**每多开一条线程，就多一处需要论证"谁拥有这份状态"**。
+
+**跨进程的通道只有三条**（完整时序见 §4.7 / §4.8）：
+
+| 通道 | 形式 | 谁 → 谁 | 内容 |
+|---|---|---|---|
+| `/run/gateway-vision.sock` | `AF_UNIX` `SOCK_SEQPACKET`（② 监听、④ 连接） | ④ → ② 判定线程 | `V1\|HELLO`（模型名+哈希）、`V1\|STATE`（类别/取流状态），单向、只传结论 |
+| `/root/models/*` | 文件 + `flock` + 原子写 | ② 写 `pending.json` → ③ 下载写 `candidate` → ④ 验证后写 `active` → ② 读结果回执 | 模型 OTA 的命令 / 候选 / 结果，**唯一能改 `active` 的是 ④** |
+| MQTT 1883 | TCP | ② ↔ broker ↔ 云端 | 上行 `gateway_to_remote`；下行 `remote_to_gateway`、`/rules`、`/model` |
+
+**线程之间靠这几把锁隔开**（每一把都对应一处"两个线程真的会同时碰"的地方）：
+
+| 锁 | 保护什么 | 谁持有 |
+|---|---|---|
+| `Device.bus_lock` | 半双工总线：限流 + `write` + `tcdrain` **整段** | 读线程（Modbus 请求）、worker（下行帧） |
+| `g_snap_mtx` | Modbus 采集快照 | 读线程写 / 判定线程读 |
+| `mqtt_mtx` | paho client（**它的同步 API 非线程安全**） | 重连线程、worker、判定线程 |
+| `g_handlers_mtx` | 主题 → 回调映射 | 启动时注册 / paho 线程查表 |
+| `app_buffer` 读写锁 | `up_buffer` / `down_buffer` | 生产者 / 消费者 |
+| 日志锁 | 一行日志不被拦腰截断 | 全部线程 |
+
+⇒ 合起来是一条贯穿全项目的纪律：**能靠"只有一个执行者"解决的，就不用锁。**
+Modbus 模块整个零锁（`post_read` 和 `on_idle` 都在读线程上跑）、规则换表与融合判定
+零锁（都在判定线程上跑）——原子性来自"只有一个执行者"，而不是加锁。
 
 **为什么 AI 必须独立成可执行文件**：`librknnrt.so` 缺失时不能影响 `app` ——
 如果做成同一个二进制加个 argv 分支，`-lrknnrt` 就是**链在一起**的，

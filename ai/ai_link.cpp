@@ -25,11 +25,11 @@
 
 struct AiLink
 {
-    int      fd;            /* -1 = 未连接 */
-    long long next_try_ms;  /* 退避：到这个时刻才重试连接 */
-    int      backoff_ms;    /* 当前退避值 */
+    int fd;                /* -1 = 未连接 */
+    long long next_try_ms; /* 退避：到这个时刻才重试连接 */
+    int backoff_ms;        /* 当前退避值 */
     unsigned long long dropped;
-    char     path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 };
 
 /** 把 '|' '=' 和控制字符换成 '_' —— 它们是协议的分隔符，不能出现在值里 */

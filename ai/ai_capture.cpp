@@ -35,7 +35,6 @@
 
 /* MJPEG 下有效长度是 bytesused；bytesperline 对压缩流没有意义（实测是 0） */
 #define BUF_COUNT       4
-#define DROP_FRAMES     5      /* STREAMON 后前几帧是黑的/花的 */
 #define MAX_DRAIN       8      /* 排空循环的硬上界（防止任何情况下的死循环） */
 
 /* ═══════════════════════ fd 的 RAII ═══════════════════════ */

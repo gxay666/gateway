@@ -55,52 +55,54 @@ extern "C"
 /** 类别名最多几个 / 每个多长 —— 序列化超长会被截断，这里先立好预算 */
 #define AI_LINK_MAX_CLS 8
 
-typedef struct AiLink AiLink;
+    typedef struct AiLink AiLink;
 
-/**
- * 打开链路（**不连接**，只创建句柄）。连接由 ai_link_tick 推进。
- * @param sock_path NULL/空串 = 用 GATEWAY_VISION_SOCK
- * @return 句柄；NULL = 内存不足
- */
-AiLink *ai_link_open(const char *sock_path);
+    /**
+     * 打开链路（**不连接**，只创建句柄）。连接由 ai_link_tick 推进。
+     * @param sock_path NULL/空串 = 用 GATEWAY_VISION_SOCK
+     * @return 句柄；NULL = 内存不足
+     */
+    AiLink *ai_link_open(const char *sock_path);
 
-/**
- * 推进连接状态机 —— 每个推理循环 tick 一次即可（内部按退避节流）。
- * @param now_ms 单调毫秒（由调用方给，便于测试注入）
- * @return 1 = 本次调用**刚连上**（调用方应立刻发 HELLO + 当前状态）；
- *         0 = 已连接（无需动作）；-1 = 未连接（在退避等待或刚失败）
- */
-int ai_link_tick(AiLink *l, long long now_ms);
+    /**
+     * 推进连接状态机 —— 每个推理循环 tick 一次即可（内部按退避节流）。
+     * @param now_ms 单调毫秒（由调用方给，便于测试注入）
+     * @return 1 = 本次调用**刚连上**（调用方应立刻发 HELLO + 当前状态）；
+     *         0 = 已连接（无需动作）；-1 = 未连接（在退避等待或刚失败）
+     */
+    int ai_link_tick(AiLink *l, long long now_ms);
 
-/** @return 1 = 当前是连接态；0 = 未连接 */
-int ai_link_isConnected(const AiLink *l);
+    /** @return 1 = 当前是连接态；0 = 未连接 */
+    int ai_link_isConnected(const AiLink *l);
 
-/**
- * 发 HELLO（每条连接成功一次；app 靠它拿到模型名/哈希做云端归因）
- * @return 0 成功；-1 = 未连接或发送失败（对端不读时丢帧，不阻塞）
- */
-int ai_link_sendHello(AiLink *l, const char *model, const char *hash, int labels);
+    /**
+     * 发 HELLO（每条连接成功一次；app 靠它拿到模型名/哈希做云端归因）
+     * @return 0 成功；-1 = 未连接或发送失败（对端不读时丢帧，不阻塞）
+     */
+    int ai_link_sendHello(AiLink *l, const char *model, const char *hash, int labels);
 
-/**
- * 发一条状态快照（**不是事件**）：chg=1 表示这是去抖后的变化，0 = 心跳。
- *
- * ⚠️ `cam_ok` 是**取流是否可用**，不能省：画面里没有人有两种完全不同的含义 ——
- *    "看过了，没人"（cam=1, cls 为空）和"根本没看成"（cam=0）。
- *    融合判断必须区分它们，否则"摄像头坏了 + 高温"会被当成"无人 + 高温"
- *    报成散热故障，而真实情况是**我们看不见**。
- *
- * @param cam_ok 1 = 取流正常；0 = 摄像头不在/失联（此时 cls 应为空）
- * @param cls_kv 形如 "person:0.92,dog:0.31"；无目标传 "" 或 NULL
- * @return 0 成功；-1 = 未连接或发送失败
- */
-int ai_link_sendState(AiLink *l, long long mono_ms, long long seq, int chg,
-                      int cam_ok, const char *cls_kv);
+    /**
+     * 发一条状态快照（**不是事件**）：chg=1 表示这是去抖后的变化，0 = 心跳。
+     *
+     * ⚠️ `cam_ok` 是**取流是否可用**，不能省：画面里没有人有两种完全不同的含义 ——
+     *    "看过了，没人"（cam=1, cls 为空）和"根本没看成"（cam=0）。
+     *    融合判断必须区分它们，否则"摄像头坏了 + 高温"会被当成"无人 + 高温"
+     *    报成散热故障，而真实情况是**我们看不见**。
+     * @param mono_ms 单调毫秒（由调用方给，便于测试注入）
+     * @param seq 序号（由调用方给，便于测试注入）
+     * @param chg 1 = 去抖后的变化；0 = 心跳
+     * @param cam_ok 1 = 取流正常；0 = 摄像头不在/失联（此时 cls 应为空）
+     * @param cls_kv 形如 "person:0.92,dog:0.31"；无目标传 "" 或 NULL
+     * @return 0 成功；-1 = 未连接或发送失败
+     */
+    int ai_link_sendState(AiLink *l, long long mono_ms, long long seq, int chg,
+                          int cam_ok, const char *cls_kv);
 
-/** 关闭并释放（可传 NULL） */
-void ai_link_close(AiLink *l);
+    /** 关闭并释放（可传 NULL） */
+    void ai_link_close(AiLink *l);
 
-/** 发送失败/丢帧累计次数（诊断用：非零说明对端不读或链路不稳） */
-unsigned long long ai_link_dropped(const AiLink *l);
+    /** 发送失败/丢帧累计次数（诊断用：非零说明对端不读或链路不稳） */
+    unsigned long long ai_link_dropped(const AiLink *l);
 
 #if defined(__cplusplus)
 }
