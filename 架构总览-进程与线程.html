@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>智能网关 · 总体框架图（进程 / 线程）</title>
+<style>
+  :root{
+    --bg:#ffffff; --panel:#f8fafc; --line:#e2e8f0; --ink:#1f2937; --muted:#64748b;
+    --proc:#1d4ed8; --thr:#0f766e; --net:#0369a1; --ctl:#7c3aed; --warn:#dc2626;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:30px 26px 70px;background:var(--bg);color:var(--ink);
+       font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+       font-size:14px;line-height:1.7;}
+  .wrap{max-width:1320px;margin:0 auto}
+  h1{font-size:23px;margin:0 0 4px;letter-spacing:.3px}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:6px}
+  .meta{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 26px}
+  .meta span{background:#f1f5f9;border:1px solid var(--line);border-radius:999px;
+             padding:2px 12px;font-size:12px;color:#475569}
+  h2{font-size:17px;margin:44px 0 4px;padding-left:11px;border-left:4px solid var(--proc)}
+  h2 .en{font-size:12px;color:var(--muted);font-weight:400;margin-left:8px}
+  .cap{color:var(--muted);font-size:12.5px;margin:0 0 12px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+         padding:10px;overflow-x:auto}
+  svg{display:block;width:100%;height:auto;min-width:1000px}
+  svg text{font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  table{border-collapse:collapse;width:100%;font-size:12.8px;margin-top:8px}
+  th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
+  th{background:#f1f5f9;font-weight:600;white-space:nowrap}
+  tbody tr:nth-child(even){background:#fbfdff}
+  code{background:#f1f5f9;padding:1px 5px;border-radius:4px;font-size:12px;
+       font-family:ui-monospace,Consolas,monospace}
+  .pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11.5px;font-weight:600;white-space:nowrap}
+  .p-dmn{background:#fee2e2;color:#991b1b}
+  .p-app{background:#dbeafe;color:#1e40af}
+  .p-upd{background:#ede9fe;color:#5b21b6}
+  .p-ai{background:#ccfbf1;color:#115e59}
+  .p-sim{background:#e2e8f0;color:#334155}
+  .tip{background:#fffbeb;border:1px solid #fde68a;border-radius:10px;
+       padding:12px 16px;font-size:13px;margin-top:14px;color:#78350f}
+  .tip b{color:#92400e}
+  ul{margin:6px 0 0;padding-left:22px}
+  li{margin:3px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>智能网关 · 总体框架图</h1>
+<div class="sub">Orange Pi 3B（RK3566 / aarch64 / Armbian）· 边缘 AI 网关 · 版本 3.1.2</div>
+<div class="meta">
+  <span>纯 C（C99 + POSIX）+ 一段 C++（视觉推理）</span>
+  <span>1 个守护进程 + 3 个子进程 + 1 个独立 systemd 服务</span>
+  <span>gateway app 内含 10 条线程</span>
+  <span>两条跨进程通道：Unix socket / 模型槽文件</span>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════ -->
+<h2>图 1 · 进程与线程总览 <span class="en">process &amp; thread topology</span></h2>
+<p class="cap">
+  上半部分是启动链与守护进程；中间三个进程框里列出各自进程内的线程；
+  下半部分是四个外部端点。红色实线 = <code>fork + execve</code> 拉起关系，其余颜色见底部图例。
+</p>
+
+<div class="panel">
+<svg viewBox="0 0 1360 1150" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="aDark" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#475569"/></marker>
+    <marker id="aRed" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#dc2626"/></marker>
+    <marker id="aSky" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#0284c7"/></marker>
+    <marker id="aPurple" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#7c3aed"/></marker>
+    <marker id="aTeal" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#0d9488"/></marker>
+  </defs>
+
+  <!-- ══════════ Band A：启动链 ══════════ -->
+  <rect x="40" y="20" width="120" height="60" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="100" y="46" text-anchor="middle" font-size="13" font-weight="700" fill="#4338ca">systemd</text>
+  <text x="100" y="64" text-anchor="middle" font-size="10" fill="#6366f1">开机引导</text>
+
+  <line x1="160" y1="50" x2="190" y2="50" stroke="#475569" stroke-width="1.6" marker-end="url(#aDark)"/>
+
+  <rect x="192" y="16" width="240" height="68" rx="10" fill="#fff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="206" y="38" font-size="12" font-weight="700" fill="#334155">gateway.service</text>
+  <text x="206" y="56" font-size="10" fill="#64748b">Type=oneshot · RemainAfterExit=yes</text>
+  <text x="206" y="72" font-size="10" fill="#64748b">ExecStart=/etc/init.d/S99gateway start</text>
+
+  <line x1="432" y1="50" x2="462" y2="50" stroke="#475569" stroke-width="1.6" marker-end="url(#aDark)"/>
+
+  <rect x="464" y="16" width="240" height="68" rx="10" fill="#fff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="478" y="38" font-size="12" font-weight="700" fill="#334155">Init/S99gateway（自启脚本）</text>
+  <text x="478" y="56" font-size="10" fill="#64748b">① mv gateway.update → /usr/bin/gateway</text>
+  <text x="478" y="72" font-size="10" fill="#64748b">② start-stop-daemon 拉起 gateway daemon</text>
+
+  <line x1="704" y1="50" x2="734" y2="50" stroke="#dc2626" stroke-width="1.8" marker-end="url(#aRed)"/>
+
+  <rect x="736" y="8" width="584" height="94" rx="10" fill="#fff" stroke="#dc2626" stroke-width="2"/>
+  <text x="752" y="32" font-size="12.5" font-weight="700" fill="#b91c1c">进程 ① · gateway daemon（/usr/bin/gateway daemon）</text>
+  <line x1="752" y1="42" x2="1304" y2="42" stroke="#fecaca" stroke-width="1"/>
+  <text x="752" y="58" font-size="10" fill="#475569">主线程（唯一）：daemon(0,1) 后台化 → 关 0/1/2 → 重定向 /root/gateway.log → 写 pid 文件</text>
+  <text x="752" y="74" font-size="10" fill="#475569">while(is_running){ 逐个 waitpid(WNOHANG) 巡检 → 异常退出立即 fork+execve 拉起; sleep(2); }</text>
+  <text x="752" y="90" font-size="10" fill="#b91c1c">熔断：fail_count &gt; 11 → reboot(RB_AUTOBOOT)　·　gateway-ai 是可选组件，不参与熔断</text>
+
+  <!-- 分发总线 -->
+  <line x1="1028" y1="102" x2="1028" y2="126" stroke="#dc2626" stroke-width="1.8"/>
+  <line x1="370" y1="126" x2="1170" y2="126" stroke="#dc2626" stroke-width="1.8"/>
+  <line x1="370" y1="126" x2="370" y2="148" stroke="#dc2626" stroke-width="1.8" marker-end="url(#aRed)"/>
+  <line x1="860" y1="126" x2="860" y2="148" stroke="#dc2626" stroke-width="1.8" marker-end="url(#aRed)"/>
+  <line x1="1170" y1="126" x2="1170" y2="148" stroke="#dc2626" stroke-width="1.8" marker-end="url(#aRed)"/>
+  <text x="378" y="142" font-size="9.5" fill="#b91c1c">fork+execve app</text>
+  <text x="868" y="142" font-size="9.5" fill="#b91c1c">fork+execve update</text>
+  <text x="1178" y="142" font-size="9.5" fill="#b91c1c">fork+execve gateway-ai</text>
+
+  <!-- ══════════ 进程 ② gateway app ══════════ -->
+  <rect x="40" y="150" width="660" height="380" rx="10" fill="#fff" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="56" y="175" font-size="13" font-weight="700" fill="#1d4ed8">进程 ② · gateway app（/usr/bin/gateway app）</text>
+  <text x="56" y="193" font-size="10" fill="#3b82f6">主业务：Modbus RTU 主站轮询 + 视觉融合判定 + MQTT 上下行　·　共 10 条线程</text>
+  <line x1="56" y1="203" x2="684" y2="203" stroke="#dbeafe" stroke-width="1"/>
+
+  <!-- 线程 chip 列 1 -->
+  <rect x="56" y="212" width="306" height="72" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="68" y="232" font-size="11" font-weight="700" fill="#1e40af">① 主线程 main（app_runner_run）</text>
+  <text x="68" y="251" font-size="9" fill="#475569">init 顺序：mqtt → pool(5) → device → modbus</text>
+  <text x="68" y="267" font-size="9" fill="#475569">→ rules → model → vision；while(is_running) sleep(1)</text>
+
+  <rect x="56" y="296" width="306" height="72" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="68" y="316" font-size="11" font-weight="700" fill="#1e40af">② 读线程 T-read（read_thread_func）</text>
+  <text x="68" y="335" font-size="9" fill="#475569">poll(/dev/ttyS3) → read → post_read 分帧 → sendUp</text>
+  <text x="68" y="351" font-size="9" fill="#475569">on_idle 驱动 Modbus 状态机（独占全部状态，零内部锁）</text>
+
+  <rect x="56" y="380" width="306" height="72" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="68" y="400" font-size="11" font-weight="700" fill="#1e40af">③ 线程池 worker ×5（app_pool_init(5)）</text>
+  <text x="68" y="419" font-size="9" fill="#475569">POSIX mq /app_pool_mq 取 Task 执行</text>
+  <text x="68" y="435" font-size="9" fill="#475569">send_task_func（上行）/ write_task_func（下行）</text>
+
+  <!-- 线程 chip 列 2 -->
+  <rect x="372" y="212" width="312" height="72" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="384" y="232" font-size="11" font-weight="700" fill="#1e40af">④ MQTT 连接管理线程</text>
+  <text x="384" y="251" font-size="9" fill="#475569">mqtt_reconnect_thread：唯一的连接路径</text>
+  <text x="384" y="267" font-size="9" fill="#475569">connect + 重订阅，退避 1→2→4→8→16→30s</text>
+
+  <rect x="372" y="296" width="312" height="72" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="384" y="316" font-size="11" font-weight="700" fill="#1e40af">⑤ paho 接收线程（MQTT 库内部创建）</text>
+  <text x="384" y="335" font-size="9" fill="#475569">msgarrvd() → find_handler(topic) → 分发</text>
+  <text x="384" y="351" font-size="9" fill="#475569">回调里只搬字节，不做重活</text>
+
+  <rect x="372" y="380" width="312" height="72" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="384" y="400" font-size="11" font-weight="700" fill="#1e40af">⑥ 判定线程 T-fusion（200ms tick）</text>
+  <text x="384" y="419" font-size="9" fill="#475569">收视觉结论 · app_rules_poll · app_model_poll</text>
+  <text x="384" y="435" font-size="9" fill="#475569">fusion_publish（conn 5）· vision_publish（conn 4）</text>
+
+  <line x1="56" y1="464" x2="684" y2="464" stroke="#dbeafe" stroke-width="1"/>
+  <text x="56" y="482" font-size="9" fill="#64748b">共享锁：bus_lock（半双工总线互斥）· up / down buffer 读写锁 · mqtt_mtx · g_handlers_mtx</text>
+  <text x="56" y="498" font-size="9" fill="#64748b">g_snap_mtx（Modbus 采集快照）· g_slot_mtx（规则 / 模型邮箱）· log_lock（日志）</text>
+  <text x="56" y="514" font-size="9" fill="#64748b">共享文件：/root/gateway-rules.json（读写）· /root/models/pending.json（写）· /root/gateway.log</text>
+
+  <!-- ══════════ 进程 ③ gateway update ══════════ -->
+  <rect x="740" y="150" width="240" height="300" rx="10" fill="#fff" stroke="#7c3aed" stroke-width="2"/>
+  <text x="754" y="175" font-size="12.5" font-weight="700" fill="#7c3aed">进程 ③ · gateway update</text>
+  <text x="754" y="191" font-size="9.5" fill="#8b5cf6">单线程常驻（/usr/bin/gateway update）</text>
+  <line x1="754" y1="200" x2="966" y2="200" stroke="#ede9fe" stroke-width="1"/>
+  <g font-size="9" fill="#475569">
+    <text x="754" y="216">for (;;) {</text>
+    <text x="754" y="230.5">　model_ota_runOnce()</text>
+    <text x="754" y="245">　　认领 pending.json（2 秒轮询）</text>
+    <text x="754" y="259.5">　　→ HTTP 下载 .rknn</text>
+    <text x="754" y="274">　　→ 边下边算 sha256</text>
+    <text x="754" y="288.5">　　→ 写 candidate + 结果文件</text>
+    <text x="754" y="303" fill="#b45309">　　⚠️ 从不提交（没能力验证）</text>
+    <text x="754" y="317.5">　固件 OTA：每 24h 一次</text>
+    <text x="754" y="332">　　fileinfo.json → 版本门</text>
+    <text x="754" y="346.5">　　→ /root/gateway.update</text>
+    <text x="754" y="361">　　→ SHA1 → sync() → reboot()</text>
+    <text x="754" y="375.5">　sleep(2);</text>
+    <text x="754" y="390">}</text>
+    <text x="754" y="404.5" fill="#b91c1c">⚠️ 任何路径都不许非零退出</text>
+    <text x="754" y="419" fill="#b91c1c">　　（否则计入 daemon 熔断）</text>
+  </g>
+
+  <!-- ══════════ 进程 ④ gateway-ai ══════════ -->
+  <rect x="1020" y="150" width="300" height="400" rx="10" fill="#fff" stroke="#0f766e" stroke-width="2"/>
+  <text x="1034" y="175" font-size="12.5" font-weight="700" fill="#0f766e">进程 ④ · gateway-ai</text>
+  <text x="1034" y="191" font-size="9.5" fill="#14b8a6">视觉推理 · 单线程主循环 · 独立可执行文件</text>
+  <line x1="1034" y1="200" x2="1306" y2="200" stroke="#ccfbf1" stroke-width="1"/>
+  <g font-size="9" fill="#475569">
+    <text x="1034" y="216">V4L2 取帧 MJPG 640×480</text>
+    <text x="1034" y="230.5">→ libjpeg 解码 → letterbox</text>
+    <text x="1034" y="245">→ RKNN 推理（板载 NPU）</text>
+    <text x="1034" y="259.5">→ 4 帧去抖 → 边沿结论</text>
+    <text x="1034" y="274">18 fps，图像一帧不出板子</text>
+    <text x="1034" y="303" fill="#0f766e" font-weight="700">ai_link 客户端</text>
+    <text x="1034" y="317.5">　SOCK_SEQPACKET · 非阻塞</text>
+    <text x="1034" y="332">　MSG_NOSIGNAL · 退避重连</text>
+    <text x="1034" y="346.5">　连上发 HELLO（模型名@哈希）</text>
+    <text x="1034" y="375.5" fill="#0f766e" font-weight="700">model_tick（3 个调用点）</text>
+    <text x="1034" y="390">　读 candidate → rknn_init 真验</text>
+    <text x="1034" y="404.5" fill="#b45309">　能加载才改 active 指针</text>
+    <text x="1034" y="419" fill="#b45309">　= 模型的唯一提交者</text>
+    <text x="1034" y="433.5">　缓刑 60s，未跑满即重启</text>
+    <text x="1034" y="448">　→ 启动自愈自动回滚</text>
+    <text x="1034" y="477" fill="#0f766e" font-weight="700">摄像头不在 = 运维事件</text>
+    <text x="1034" y="491.5">　退避 1→30s，永不退出</text>
+  </g>
+
+  <!-- ══════════ app ↔ gateway-ai 视觉通道 ══════════ -->
+  <text x="706" y="466" font-size="10" fill="#0f766e">Unix socket（SOCK_SEQPACKET）</text>
+  <text x="706" y="480" font-size="10" fill="#0f766e">/run/gateway-vision.sock</text>
+  <text x="706" y="512" font-size="10" fill="#0f766e">app 服务端 · gateway-ai 客户端</text>
+  <path d="M700,495 H940 A10,10 0 0 1 960,495 H1020" fill="none" stroke="#ffffff" stroke-width="8"/>
+  <path d="M700,495 H940 A10,10 0 0 1 960,495 H1020" fill="none" stroke="#0d9488" stroke-width="2"
+        marker-start="url(#aTeal)" marker-end="url(#aTeal)"/>
+
+  <!-- ══════════ 到外部端点的连线 ══════════ -->
+  <line x1="155" y1="530" x2="155" y2="786" stroke="#0284c7" stroke-width="1.8" marker-end="url(#aSky)"/>
+  <line x1="405" y1="530" x2="405" y2="786" stroke="#0d9488" stroke-width="1.8" marker-end="url(#aTeal)"/>
+  <line x1="950" y1="450" x2="950" y2="786" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#aPurple)"/>
+  <line x1="1170" y1="550" x2="1170" y2="786" stroke="#0d9488" stroke-width="1.8" marker-end="url(#aTeal)"/>
+  <text x="163" y="662" font-size="9.5" fill="#0369a1">MQTT / JSON · QoS1</text>
+  <text x="413" y="662" font-size="9.5" fill="#0f766e">Modbus RTU 主站轮询</text>
+  <text x="958" y="662" font-size="9.5" fill="#6d28d9">HTTP 下载</text>
+  <text x="1162" y="662" font-size="9.5" fill="#0f766e" text-anchor="end">V4L2 取流</text>
+
+  <!-- ══════════ 外部端点 ══════════ -->
+  <rect x="40" y="790" width="230" height="100" rx="10" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.5"/>
+  <text x="56" y="814" font-size="12" font-weight="700" fill="#0369a1">MQTT Broker</text>
+  <text x="56" y="834" font-size="9.5" fill="#0c4a6e">mosquitto :1883</text>
+  <text x="56" y="850" font-size="9.5" fill="#0c4a6e">上行 gateway_to_remote</text>
+  <text x="56" y="866" font-size="9.5" fill="#0c4a6e">下行 remote_to_gateway</text>
+  <text x="56" y="882" font-size="9.5" fill="#0c4a6e">控制 …/rules · …/model</text>
+
+  <rect x="290" y="790" width="230" height="100" rx="10" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5"/>
+  <text x="306" y="814" font-size="12" font-weight="700" fill="#0f766e">下游 Modbus RTU 从站</text>
+  <text x="306" y="834" font-size="9.5" fill="#115e59">/dev/ttyS3 · 9600 8N1</text>
+  <text x="306" y="850" font-size="9.5" fill="#115e59">网关 = 主站（轮询表驱动）</text>
+  <text x="306" y="866" font-size="9.5" fill="#115e59">演示时 = gateway-sim-slave</text>
+  <text x="306" y="882" font-size="9.5" fill="#115e59">.service 的 PTY 软链</text>
+
+  <rect x="740" y="790" width="240" height="100" rx="10" fill="#faf5ff" stroke="#d8b4fe" stroke-width="1.5"/>
+  <text x="756" y="814" font-size="12" font-weight="700" fill="#6d28d9">HTTP 服务器</text>
+  <text x="756" y="834" font-size="9.5" fill="#4c1d95">fileinfo.json（版本信息）</text>
+  <text x="756" y="850" font-size="9.5" fill="#4c1d95">固件包 / 模型文件 .rknn</text>
+  <text x="756" y="866" font-size="9.5" fill="#4c1d95">host 白名单</text>
+  <text x="756" y="882" font-size="9.5" fill="#4c1d95">192.168.63.181</text>
+
+  <rect x="1020" y="790" width="300" height="100" rx="10" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5"/>
+  <text x="1036" y="814" font-size="12" font-weight="700" fill="#0f766e">USB 摄像头（UVC）</text>
+  <text x="1036" y="834" font-size="9.5" fill="#115e59">/dev/v4l/by-path/platform-xhci…</text>
+  <text x="1036" y="850" font-size="9.5" fill="#115e59">MJPG 640×480 · mmap 取流</text>
+  <text x="1036" y="866" font-size="9.5" fill="#115e59">用 by-path 而非 /dev/videoN</text>
+  <text x="1036" y="882" font-size="9.5" fill="#115e59">（拔插后 videoN 会变）</text>
+
+  <!-- ══════════ 图例 ══════════ -->
+  <rect x="40" y="920" width="1280" height="84" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="60" y="944" font-size="12" font-weight="700" fill="#334155">图例</text>
+  <rect x="60" y="958" width="24" height="14" rx="4" fill="#fff" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="92" y="970" font-size="10" fill="#475569">进程（可执行文件）</text>
+  <rect x="240" y="958" width="24" height="14" rx="4" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2"/>
+  <text x="272" y="970" font-size="10" fill="#475569">线程</text>
+  <line x1="380" y1="965" x2="416" y2="965" stroke="#dc2626" stroke-width="1.8" marker-end="url(#aRed)"/>
+  <text x="424" y="970" font-size="10" fill="#475569">fork / execve</text>
+  <line x1="560" y1="965" x2="596" y2="965" stroke="#0284c7" stroke-width="1.8" marker-end="url(#aSky)"/>
+  <text x="604" y="970" font-size="10" fill="#475569">网络（MQTT / HTTP）</text>
+  <line x1="780" y1="965" x2="816" y2="965" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#aPurple)"/>
+  <text x="824" y="970" font-size="10" fill="#475569">控制面（规则 / 模型）</text>
+  <line x1="1000" y1="965" x2="1036" y2="965" stroke="#0d9488" stroke-width="2" marker-start="url(#aTeal)" marker-end="url(#aTeal)"/>
+  <text x="1044" y="970" font-size="10" fill="#475569">视觉通道 / 串口</text>
+
+  <!-- ══════════ 纪律说明 ══════════ -->
+  <rect x="40" y="1024" width="1280" height="106" rx="10" fill="#fffbeb" stroke="#fde68a"/>
+  <text x="60" y="1048" font-size="11.5" font-weight="700" fill="#92400e">四条贯穿全局的纪律（图里看不出来，但决定了整个线程模型）</text>
+  <text x="60" y="1068" font-size="10.5" fill="#78350f">① Modbus 全部状态由读线程独占（post_read / on_idle 跑在同一线程）→ 模块内部零锁　② 融合判定只有一个执行者（T-fusion）→ 规则换表的原子性来自「只有一个执行者」</text>
+  <text x="60" y="1086" font-size="10.5" fill="#78350f">③ 模型的下载者（update）与提交者（gateway-ai）必须是两个进程 —— 只有 gateway-ai 链了 librknnrt，验得了模型　④ gateway-ai 是可选子系统，不计熔断，避免拖垮 Modbus 主链路</text>
+  <text x="60" y="1104" font-size="10.5" fill="#78350f">⑤ 上行只有一条出口：app_device_sendUpFrame → up_buffer → 线程池 → MQTT；视觉结论、融合结论、规则/模型回执全部复用这一条，不另开主题</text>
+</svg>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════ -->
+<h2>图 2 · gateway app 内部：线程协作与数据流 <span class="en">intra-process threads &amp; dataflow</span></h2>
+<p class="cap">
+  四条通路。注意：<b>上行 / 下行各自有独立的缓冲区与线程池任务</b>，串口读线程永不被网络 IO 阻塞；
+  控制面（第 ④ 行）与数据面（第 ② 行）在 broker 层就分开了 —— 订阅是精确匹配，订了
+  <code>remote_to_gateway</code> 收不到 <code>remote_to_gateway/rules</code>。
+</p>
+
+<div class="panel">
+<svg viewBox="0 0 1360 620" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="bSky" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#0284c7"/></marker>
+    <marker id="bTeal" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#0d9488"/></marker>
+    <marker id="bPurple" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#7c3aed"/></marker>
+    <marker id="bSlate" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#475569"/></marker>
+  </defs>
+
+  <!-- ── ① 上行数据面 ── -->
+  <rect x="40" y="28" width="150" height="22" rx="11" fill="#dbeafe"/>
+  <text x="52" y="43" font-size="11" font-weight="700" fill="#1e40af">① 上行数据面</text>
+  <g>
+    <rect x="40" y="52" width="110" height="56" rx="8" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.3"/>
+    <text x="95" y="76" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">/dev/ttyS3</text>
+    <text x="95" y="93" text-anchor="middle" font-size="9" fill="#115e59">9600 8N1</text>
+
+    <rect x="175" y="52" width="130" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="240" y="76" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">读线程 T-read</text>
+    <text x="240" y="93" text-anchor="middle" font-size="9" fill="#475569">poll → read()</text>
+
+    <rect x="330" y="52" width="130" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="395" y="76" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">post_read 分帧</text>
+    <text x="395" y="93" text-anchor="middle" font-size="9" fill="#475569">app_modbus 长度驱动</text>
+
+    <rect x="485" y="52" width="110" height="56" rx="8" fill="#fefce8" stroke="#fde68a" stroke-width="1.3"/>
+    <text x="540" y="76" text-anchor="middle" font-size="10.5" font-weight="700" fill="#a16207">up_buffer</text>
+    <text x="540" y="93" text-anchor="middle" font-size="9" fill="#713f12">app_buffer 写锁</text>
+
+    <rect x="620" y="52" width="130" height="56" rx="8" fill="#fefce8" stroke="#fde68a" stroke-width="1.3"/>
+    <text x="685" y="76" text-anchor="middle" font-size="10.5" font-weight="700" fill="#a16207">mq /app_pool_mq</text>
+    <text x="685" y="93" text-anchor="middle" font-size="9" fill="#713f12">POSIX 消息队列</text>
+
+    <rect x="775" y="52" width="150" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="850" y="76" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">worker send_task_func</text>
+    <text x="850" y="93" text-anchor="middle" font-size="9" fill="#475569">charsToJson</text>
+
+    <rect x="950" y="52" width="160" height="56" rx="8" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.3"/>
+    <text x="1030" y="76" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0369a1">app_mqtt_send</text>
+    <text x="1030" y="93" text-anchor="middle" font-size="9" fill="#0c4a6e">TOPIC_PUSH / QoS1</text>
+
+    <rect x="1135" y="52" width="185" height="56" rx="8" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.3"/>
+    <text x="1227" y="76" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0369a1">MQTT Broker</text>
+    <text x="1227" y="93" text-anchor="middle" font-size="9" fill="#0c4a6e">gateway_to_remote</text>
+  </g>
+  <line x1="150" y1="80" x2="171" y2="80" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="305" y1="80" x2="326" y2="80" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="460" y1="80" x2="481" y2="80" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="595" y1="80" x2="616" y2="80" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="750" y1="80" x2="771" y2="80" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="925" y1="80" x2="946" y2="80" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="1110" y1="80" x2="1131" y2="80" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+
+  <!-- ── ② 下行数据面 ── -->
+  <rect x="40" y="160" width="230" height="22" rx="11" fill="#e0f2fe"/>
+  <text x="52" y="175" font-size="11" font-weight="700" fill="#075985">② 下行数据面（只读：写请求显式拒绝）</text>
+  <g>
+    <rect x="40" y="184" width="150" height="56" rx="8" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.3"/>
+    <text x="115" y="208" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0369a1">MQTT Broker</text>
+    <text x="115" y="225" text-anchor="middle" font-size="9" fill="#0c4a6e">remote_to_gateway</text>
+
+    <rect x="215" y="184" width="250" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="340" y="208" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">paho 接收线程 msgarrvd</text>
+    <text x="340" y="225" text-anchor="middle" font-size="9" fill="#475569">find_handler(topic) → 按主题分发</text>
+
+    <rect x="490" y="184" width="200" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="590" y="208" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">receive_msg_callback</text>
+    <text x="590" y="225" text-anchor="middle" font-size="9" fill="#475569">jsonToChars</text>
+
+    <rect x="715" y="184" width="110" height="56" rx="8" fill="#fefce8" stroke="#fde68a" stroke-width="1.3"/>
+    <text x="770" y="208" text-anchor="middle" font-size="10.5" font-weight="700" fill="#a16207">down_buffer</text>
+    <text x="770" y="225" text-anchor="middle" font-size="9" fill="#713f12">app_buffer 读锁</text>
+
+    <rect x="850" y="184" width="130" height="56" rx="8" fill="#fefce8" stroke="#fde68a" stroke-width="1.3"/>
+    <text x="915" y="208" text-anchor="middle" font-size="10.5" font-weight="700" fill="#a16207">mq /app_pool_mq</text>
+    <text x="915" y="225" text-anchor="middle" font-size="9" fill="#713f12">POSIX 消息队列</text>
+
+    <rect x="1005" y="184" width="315" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="1162" y="208" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">worker write_task_func</text>
+    <text x="1162" y="225" text-anchor="middle" font-size="9" fill="#475569">pre_write（只读拒绝）→ writeFrame（bus_lock）</text>
+  </g>
+  <line x1="190" y1="212" x2="211" y2="212" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="465" y1="212" x2="486" y2="212" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="690" y1="212" x2="711" y2="212" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="825" y1="212" x2="846" y2="212" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+  <line x1="980" y1="212" x2="1001" y2="212" stroke="#0284c7" stroke-width="1.6" marker-end="url(#bSky)"/>
+
+  <!-- ── ③ 融合判定 ── -->
+  <rect x="40" y="292" width="250" height="22" rx="11" fill="#ccfbf1"/>
+  <text x="52" y="307" font-size="11" font-weight="700" fill="#115e59">③ 融合判定（唯一执行者）</text>
+  <g>
+    <rect x="40" y="316" width="170" height="56" rx="8" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.3"/>
+    <text x="125" y="340" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">gateway-ai</text>
+    <text x="125" y="357" text-anchor="middle" font-size="9" fill="#115e59">视觉推理进程</text>
+
+    <rect x="235" y="316" width="290" height="56" rx="8" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.3"/>
+    <text x="380" y="340" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">Unix socket · SOCK_SEQPACKET</text>
+    <text x="380" y="357" text-anchor="middle" font-size="9" fill="#115e59">/run/gateway-vision.sock</text>
+
+    <rect x="550" y="316" width="220" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="660" y="340" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">判定线程 T-fusion</text>
+    <text x="660" y="357" text-anchor="middle" font-size="9" fill="#475569">200ms tick（VISION_TICK_MS）</text>
+
+    <rect x="795" y="316" width="270" height="56" rx="8" fill="#fefce8" stroke="#fde68a" stroke-width="1.3"/>
+    <text x="930" y="340" text-anchor="middle" font-size="10.5" font-weight="700" fill="#a16207">app_modbus_getSnapshot</text>
+    <text x="930" y="357" text-anchor="middle" font-size="9" fill="#713f12">g_snap_mtx（唯一允许跨线程的 API）</text>
+
+    <rect x="1090" y="316" width="230" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="1205" y="340" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">app_fusion_step</text>
+    <text x="1205" y="357" text-anchor="middle" font-size="9" fill="#475569">3×3 规则表 → conn_type 4 / 5</text>
+  </g>
+  <line x1="210" y1="344" x2="231" y2="344" stroke="#0d9488" stroke-width="1.8" marker-end="url(#bTeal)"/>
+  <line x1="525" y1="344" x2="546" y2="344" stroke="#0d9488" stroke-width="1.8" marker-end="url(#bTeal)"/>
+  <line x1="770" y1="344" x2="791" y2="344" stroke="#0d9488" stroke-width="1.8" marker-end="url(#bTeal)"/>
+  <line x1="1065" y1="344" x2="1086" y2="344" stroke="#0d9488" stroke-width="1.8" marker-end="url(#bTeal)"/>
+
+  <!-- ── ④ 控制面 ── -->
+  <rect x="40" y="424" width="230" height="22" rx="11" fill="#ede9fe"/>
+  <text x="52" y="439" font-size="11" font-weight="700" fill="#5b21b6">④ 控制面（规则 / 模型下发）</text>
+  <g>
+    <rect x="40" y="448" width="270" height="56" rx="8" fill="#faf5ff" stroke="#d8b4fe" stroke-width="1.3"/>
+    <text x="175" y="472" text-anchor="middle" font-size="10.5" font-weight="700" fill="#6d28d9">云端 publish</text>
+    <text x="175" y="489" text-anchor="middle" font-size="9" fill="#4c1d95">remote_to_gateway/{rules,model}</text>
+
+    <rect x="335" y="448" width="190" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="430" y="472" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">paho 回调</text>
+    <text x="430" y="489" text-anchor="middle" font-size="9" fill="#475569">锁内只 memcpy</text>
+
+    <rect x="550" y="448" width="180" height="56" rx="8" fill="#fefce8" stroke="#fde68a" stroke-width="1.3"/>
+    <text x="640" y="472" text-anchor="middle" font-size="10.5" font-weight="700" fill="#a16207">有界邮箱</text>
+    <text x="640" y="489" text-anchor="middle" font-size="9" fill="#713f12">g_slot_mtx</text>
+
+    <rect x="755" y="448" width="290" height="56" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3"/>
+    <text x="900" y="472" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e40af">T-fusion：app_rules_poll / app_model_poll</text>
+    <text x="900" y="489" text-anchor="middle" font-size="9" fill="#475569">解析 → 校验 → 版本门 → 落盘 → 换表 → 回执</text>
+
+    <rect x="1070" y="448" width="250" height="56" rx="8" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.3"/>
+    <text x="1195" y="472" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0369a1">回执 conn_type 6 / 7</text>
+    <text x="1195" y="489" text-anchor="middle" font-size="9" fill="#0c4a6e">→ up_buffer → 线程池 → MQTT</text>
+  </g>
+  <line x1="310" y1="476" x2="331" y2="476" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#bPurple)"/>
+  <line x1="525" y1="476" x2="546" y2="476" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#bPurple)"/>
+  <line x1="730" y1="476" x2="751" y2="476" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#bPurple)"/>
+  <line x1="1045" y1="476" x2="1066" y2="476" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#bPurple)"/>
+
+  <!-- 底部说明 -->
+  <rect x="40" y="530" width="1280" height="66" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="58" y="552" font-size="10.5" fill="#475569">· <tspan font-weight="700">两个平面靠 topic 分开</tspan>：数据面 <tspan font-weight="700">remote_to_gateway</tspan>（把字节写回下游设备）与控制面 <tspan font-weight="700">remote_to_gateway/rules|model</tspan>（网关自己消化，一个字节都不出串口）。MQTT 订阅是精确匹配，两者在 broker 层就隔离了。</text>
+  <text x="58" y="570" font-size="10.5" fill="#475569">· <tspan font-weight="700">上行只有一条出口</tspan>：读线程、判定线程都调 <tspan font-weight="700">app_device_sendUp / app_device_sendUpFrame</tspan>，之后走同一条 up_buffer → 线程池 → MQTT 的路，回执因此不另开主题。</text>
+  <text x="58" y="588" font-size="10.5" fill="#475569">· <tspan font-weight="700">判定线程绝不碰</tspan>：串口 fd、总线锁、mqtt client —— 只调 sendUpFrame、getSnapshot（自带锁）、app_mqtt_isConnected（读 volatile 标志），于是与既有锁之间零锁序交互。</text>
+</svg>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════ -->
+<h2>图 3 · 跨进程控制面接力：模型 OTA <span class="en">cross-process handoff</span></h2>
+<p class="cap">
+  这条链路横跨三个进程，是本项目最能体现「谁拥有资源，谁才是唯一的提交者」的地方：
+  <b>app 只发命令、update 只下载、gateway-ai 才提交</b>，四者靠 <code>/root/models/</code> 下的文件接力，全程不重启任何进程。
+</p>
+
+<div class="panel">
+<svg viewBox="0 0 1360 720" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="cPurple" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#7c3aed"/></marker>
+    <marker id="cSlate" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#475569"/></marker>
+    <marker id="cTeal" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0.5 L10,5 L0,9.5 z" fill="#0d9488"/></marker>
+  </defs>
+
+  <!-- 泳道头 -->
+  <rect x="55" y="28" width="170" height="48" rx="9" fill="#faf5ff" stroke="#c084fc" stroke-width="1.5"/>
+  <text x="140" y="49" text-anchor="middle" font-size="11.5" font-weight="700" fill="#6d28d9">云端</text>
+  <text x="140" y="66" text-anchor="middle" font-size="9" fill="#4c1d95">rules_pub / model_pub</text>
+
+  <rect x="335" y="28" width="170" height="48" rx="9" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="420" y="49" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1d4ed8">进程 ② gateway app</text>
+  <text x="420" y="66" text-anchor="middle" font-size="9" fill="#1e40af">paho 回调 + 判定线程</text>
+
+  <rect x="635" y="28" width="170" height="48" rx="9" fill="#fefce8" stroke="#fde68a" stroke-width="1.5"/>
+  <text x="720" y="49" text-anchor="middle" font-size="11.5" font-weight="700" fill="#a16207">文件系统 /root/models</text>
+  <text x="720" y="66" text-anchor="middle" font-size="9" fill="#713f12">唯一的跨进程通道</text>
+
+  <rect x="905" y="28" width="170" height="48" rx="9" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.5"/>
+  <text x="990" y="49" text-anchor="middle" font-size="11.5" font-weight="700" fill="#6d28d9">进程 ③ gateway update</text>
+  <text x="990" y="66" text-anchor="middle" font-size="9" fill="#5b21b6">单线程 · 2 秒轮询认领</text>
+
+  <rect x="1155" y="28" width="170" height="48" rx="9" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5"/>
+  <text x="1240" y="49" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f766e">进程 ④ gateway-ai</text>
+  <text x="1240" y="66" text-anchor="middle" font-size="9" fill="#115e59">唯一链了 librknnrt</text>
+
+  <!-- 生命线 -->
+  <line x1="140" y1="76" x2="140" y2="596" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 5"/>
+  <line x1="420" y1="76" x2="420" y2="596" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 5"/>
+  <line x1="720" y1="76" x2="720" y2="596" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 5"/>
+  <line x1="990" y1="76" x2="990" y2="596" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 5"/>
+  <line x1="1240" y1="76" x2="1240" y2="596" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 5"/>
+
+  <!-- ① 云端 -> app -->
+  <text x="132" y="104" font-size="9.5" font-weight="700" fill="#7c3aed">①</text>
+  <text x="146" y="104" font-size="9.5" fill="#4c1d95">publish remote_to_gateway/model｛url + sha256 + 80 个标签｝</text>
+  <line x1="140" y1="112" x2="416" y2="112" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#cPurple)"/>
+
+  <!-- ② app -> 云端 -->
+  <text x="146" y="144" font-size="9.5" font-weight="700" fill="#7c3aed">②</text>
+  <text x="160" y="144" font-size="9.5" fill="#4c1d95">回执 MODEL|ok=1|res=queued（conn_type 7）</text>
+  <line x1="420" y1="152" x2="144" y2="152" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#cPurple)"/>
+
+  <!-- ③ app -> 文件 -->
+  <text x="428" y="184" font-size="9.5" font-weight="700" fill="#7c3aed">③</text>
+  <text x="442" y="184" font-size="9.5" fill="#4c1d95">写 pending.json（命令 + cmd_id）· 版本门在这里</text>
+  <line x1="420" y1="192" x2="716" y2="192" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#cPurple)"/>
+
+  <!-- ④ 文件 -> update -->
+  <text x="728" y="224" font-size="9.5" font-weight="700" fill="#a16207">④</text>
+  <text x="742" y="224" font-size="9.5" fill="#713f12">认领任务（2 秒轮询，无任务立即返回）</text>
+  <line x1="720" y1="232" x2="986" y2="232" stroke="#a16207" stroke-width="1.8" marker-end="url(#cSlate)"/>
+
+  <!-- ⑤ update -> 云端（HTTP） -->
+  <text x="430" y="264" font-size="9.5" font-weight="700" fill="#6d28d9">⑤</text>
+  <text x="444" y="264" font-size="9.5" fill="#4c1d95">HTTP GET 下载 .rknn（边下边算 sha256 · host 白名单 · 大小上限）</text>
+  <line x1="990" y1="272" x2="144" y2="272" stroke="#7c3aed" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#cPurple)"/>
+
+  <!-- ⑥ update -> 文件 -->
+  <text x="728" y="304" font-size="9.5" font-weight="700" fill="#a16207">⑥</text>
+  <text x="742" y="304" font-size="9.5" fill="#713f12">写 candidate 槽 + 元数据 + 结果文件（⚠️ 从不提交）</text>
+  <line x1="990" y1="312" x2="724" y2="312" stroke="#a16207" stroke-width="1.8" marker-end="url(#cSlate)"/>
+
+  <!-- ⑦ 文件 -> ai -->
+  <text x="1024" y="344" font-size="9.5" font-weight="700" fill="#0f766e">⑦</text>
+  <text x="1038" y="344" font-size="9.5" fill="#115e59">model_tick 读 candidate</text>
+  <line x1="720" y1="352" x2="1236" y2="352" stroke="#0d9488" stroke-width="1.8" marker-end="url(#cTeal)"/>
+
+  <!-- ⑧ ai 自处理 -->
+  <rect x="1080" y="372" width="266" height="46" rx="8" fill="#ccfbf1" stroke="#5eead4" stroke-width="1.2"/>
+  <text x="1092" y="390" font-size="9.5" font-weight="700" fill="#115e59">⑧ rknn_init 真验一遍</text>
+  <text x="1092" y="406" font-size="9" fill="#115e59">只有链了 librknnrt 的进程才验得了模型</text>
+
+  <!-- ⑨ ai -> 文件 -->
+  <text x="1024" y="440" font-size="9.5" font-weight="700" fill="#0f766e">⑨</text>
+  <text x="1038" y="440" font-size="9.5" fill="#115e59">能加载才改 active 指针 + apply_result.json（提交 = 一次原子写）</text>
+  <line x1="1240" y1="448" x2="724" y2="448" stroke="#0d9488" stroke-width="1.8" marker-end="url(#cTeal)"/>
+
+  <!-- ⑩ 文件 -> app -->
+  <text x="428" y="480" font-size="9.5" font-weight="700" fill="#7c3aed">⑩</text>
+  <text x="442" y="480" font-size="9.5" fill="#4c1d95">读结果文件（downloaded / applied / failed / rolled_back）</text>
+  <line x1="720" y1="488" x2="424" y2="488" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#cPurple)"/>
+
+  <!-- ⑪ app -> 云端 -->
+  <text x="146" y="520" font-size="9.5" font-weight="700" fill="#7c3aed">⑪</text>
+  <text x="160" y="520" font-size="9.5" fill="#4c1d95">回执 MODEL|ok=1|res=applied（conn_type 7）</text>
+  <line x1="420" y1="528" x2="144" y2="528" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#cPurple)"/>
+
+  <!-- ⑫ 归因 -->
+  <text x="146" y="560" font-size="9.5" font-weight="700" fill="#7c3aed">⑫</text>
+  <text x="160" y="560" font-size="9.5" fill="#4c1d95">之后每条结论里的 m= 就是生效模型的内容哈希（归因即回执）</text>
+  <line x1="140" y1="568" x2="416" y2="568" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#cPurple)"/>
+
+  <!-- 缓刑说明 -->
+  <rect x="60" y="616" width="1286" height="86" rx="10" fill="#fffbeb" stroke="#fde68a"/>
+  <text x="78" y="640" font-size="11" font-weight="700" fill="#92400e">「能加载 ≠ 能用」：proven 缓刑的一上一下两截（缺了它，坏模型会让视觉永久死亡而现场只有一行节流日志）</text>
+  <text x="78" y="660" font-size="10" fill="#78350f"><tspan font-weight="700">转正：</tspan>切换后置 proven=0，跑满 60 秒才置 1。</text>
+  <text x="78" y="678" font-size="10" fill="#78350f"><tspan font-weight="700">退回：</tspan>启动时若 active 仍是 proven=0（= 上次切换后没跑满就重启了）且 previous 存在 → 自动回滚，并回执 MODEL|ok=0|res=auto_rolled_back|err=probation_failed。没有 previous 就不退回 —— 宁可继续用可疑的 active，也不能把仅有的一版废掉。</text>
+  <text x="78" y="696" font-size="10" fill="#78350f"><tspan font-weight="700">回滚为什么便宜：</tspan>提交只是一次对 active 指针的原子写，旧模型文件从不搬家 —— 断电重启的恢复逻辑一行都不用写，指针指向谁谁就是生效的。</text>
+</svg>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════ -->
+<h2>表 1 · 进程清单</h2>
+<table>
+  <thead><tr><th>进程</th><th>可执行文件</th><th>由谁拉起</th><th>线程数</th><th>职责</th><th>异常退出是否触发整机重启</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><span class="pill p-dmn">① gateway daemon</span></td>
+      <td><code>/usr/bin/gateway daemon</code></td>
+      <td>S99gateway / systemd</td>
+      <td>1（主线程）</td>
+      <td>后台化、日志重定向到 <code>/root/gateway.log</code>、写 pid、每 2 秒 <code>waitpid(WNOHANG)</code> 巡检并拉起子进程</td>
+      <td>—（它自己就是最后一环）</td>
+    </tr>
+    <tr>
+      <td><span class="pill p-app">② gateway app</span></td>
+      <td><code>/usr/bin/gateway app</code></td>
+      <td>daemon 的 <code>fork + execve</code></td>
+      <td><b>10</b></td>
+      <td>Modbus RTU 主站轮询、视觉融合判定、MQTT 上下行、规则 / 模型控制面入口</td>
+      <td>是（<code>fail_count &gt; 11</code> → <code>reboot(RB_AUTOBOOT)</code>）</td>
+    </tr>
+    <tr>
+      <td><span class="pill p-upd">③ gateway update</span></td>
+      <td><code>/usr/bin/gateway update</code></td>
+      <td>daemon 的 <code>fork + execve</code></td>
+      <td>1（<code>for(;;)</code> 主循环）</td>
+      <td>固件 OTA（每 24h）+ 模型 OTA 认领下载（每 2 秒）</td>
+      <td>配置为是，但代码保证<b>任何路径都不非零退出</b>（否则"下载失败 11 次"会变成一次莫名重启）</td>
+    </tr>
+    <tr>
+      <td><span class="pill p-ai">④ gateway-ai</span></td>
+      <td><code>/usr/bin/gateway-ai</code></td>
+      <td>daemon 的 <code>fork + execve</code></td>
+      <td>1（主循环）</td>
+      <td>V4L2 取帧 → NPU 推理 → 去抖 → 结论上报；模型槽的<b>唯一提交者</b></td>
+      <td><b>否</b> —— 可选子系统，起不来只记日志（限流 60s），避免拖死 Modbus 主链路</td>
+    </tr>
+    <tr>
+      <td><span class="pill p-sim">gateway-sim-slave</span></td>
+      <td>—（systemd 服务）</td>
+      <td>systemd，先于网关启动</td>
+      <td>—</td>
+      <td>建一对 PTY 并常驻应答，模拟 Modbus 从站（<code>/run/gateway-sim/ttyGW</code>）</td>
+      <td>—（<b>不归 daemon 托管</b>）</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>表 2 · 线程清单（gateway app 内 10 条）</h2>
+<table>
+  <thead><tr><th>#</th><th>线程</th><th>创建点</th><th>职责</th><th>关键协作 / 纪律</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>主线程 <code>main</code></td><td><code>main.c</code> → <code>app_runner_run()</code></td><td>按序初始化各模块，然后 <code>while(is_running) sleep(1)</code></td><td>收尾顺序固定：<code>vision_stop</code> → <code>device_destroy</code> → <code>mqtt_close</code>，反了就是 use-after-free</td></tr>
+    <tr><td>2</td><td>读线程 <code>read_thread_func</code></td><td><code>app_device_start()</code></td><td><code>poll</code> → <code>read</code> → <code>post_read</code> 分帧 → <code>sendUp</code>；用 <code>post_read(buf, 0)</code> 把残留帧榨干</td><td><b>独占 app_modbus 全部状态</b>（<code>post_read</code> 与 <code>on_idle</code> 都跑在这条线程）→ 模块内部零锁</td></tr>
+    <tr><td>3–7</td><td>线程池 worker ×5</td><td><code>app_pool_init(5)</code></td><td>从 <code>/app_pool_mq</code> 取 <code>Task{func,arg}</code> 执行：上行 <code>send_task_func</code> / 下行 <code>write_task_func</code></td><td>把网络 IO 从读线程卸载出去；<code>mq_timedsend</code> 超时即丢帧，绝不让读线程无限等</td></tr>
+    <tr><td>8</td><td>MQTT 连接管理线程 <code>mqtt_reconnect_thread</code></td><td><code>app_mqtt_init()</code></td><td><b>唯一的连接路径</b>：未连接就 connect + 重订阅，退避 1→2→4→8→16→30s</td><td>持 <code>mqtt_mtx</code> 调 paho（同步 API 非线程安全）；重连后必须重订阅，否则"上行恢复、下行永远静默"</td></tr>
+    <tr><td>9</td><td>paho 接收线程</td><td><code>MQTTClient_setCallbacks()</code>（库内部创建）</td><td><code>msgarrvd</code> → <code>find_handler(topic)</code> → 分发给数据面 / 控制面 handler</td><td>回调里<b>不做重活</b>：规则 / 模型回调锁内只 memcpy 进有界邮箱</td></tr>
+    <tr><td>10</td><td>判定线程 <code>vision_thread</code>（T-fusion）</td><td><code>app_vision_start()</code></td><td>200ms tick：accept/recv 视觉结论 → <code>app_rules_poll</code> → <code>app_model_poll</code> → <code>fusion_publish</code> → <code>vision_publish</code></td><td><b>融合判定的唯一执行者</b>；规则换表、模型命令的校验/落盘也在这条线程 → 原子性来自"只有一个执行者"，不需要锁</td></tr>
+  </tbody>
+</table>
+
+<h2>表 3 · 跨进程 / 跨线程通道</h2>
+<table>
+  <thead><tr><th>通道</th><th>类型</th><th>两端</th><th>承载内容</th></tr></thead>
+  <tbody>
+    <tr><td><code>/run/gateway-vision.sock</code></td><td>Unix 域 socket，<code>SOCK_SEQPACKET</code></td><td>app（服务端，判定线程）↔ gateway-ai（客户端）</td><td><code>V1|HELLO</code>（模型名@哈希）、<code>V1|STATE</code>（cam/cls/seq/chg）；保留消息边界 + 对端死亡有 EOF 通知</td></tr>
+    <tr><td><code>/root/models/</code></td><td>文件系统</td><td>app 写 pending → update 下载写 candidate → gateway-ai 提交 active → app 读 result</td><td>模型 OTA 的四段接力（图 3）</td></tr>
+    <tr><td><code>/root/gateway-rules.json</code></td><td>文件系统</td><td>判定线程独占读写</td><td>规则持久化 —— <b>先落盘再换表</b>，<code>ok=1</code> 的含义是"已生效且已落盘"</td></tr>
+    <tr><td><code>/app_pool_mq</code></td><td>POSIX 消息队列（<code>mq_open</code>）</td><td>读线程 / paho 回调 → 5 个 worker</td><td>任务派发；启动时先 <code>mq_unlink</code>，否则上个进程镜像里的野函数指针会连崩 11 次把整机拖进重启</td></tr>
+    <tr><td><code>up_buffer</code> / <code>down_buffer</code></td><td>内存双缓冲（读锁 / 写锁分离）</td><td>读线程、判定线程 → worker</td><td>上行、下行解耦：串口读线程永不被网络 IO 阻塞</td></tr>
+    <tr><td>MQTT 四个主题</td><td>TCP（QoS1）</td><td>app ↔ broker</td><td><code>gateway_to_remote</code> / <code>remote_to_gateway</code> / <code>…/rules</code> / <code>…/model</code></td></tr>
+    <tr><td><code>/dev/ttyS3</code></td><td>串口 9600 8N1</td><td>app ↔ 下游从站（或模拟从站 PTY）</td><td>Modbus RTU 主站请求 / 响应 ADU</td></tr>
+    <tr><td>HTTP</td><td>TCP</td><td>update ↔ 服务器</td><td><code>fileinfo.json</code>、固件包、<code>.rknn</code> 模型（host 白名单）</td></tr>
+  </tbody>
+</table>
+
+<h2>表 4 · 共享资源与锁</h2>
+<table>
+  <thead><tr><th>共享资源</th><th>保护方式</th><th>写者</th><th>读者</th></tr></thead>
+  <tbody>
+    <tr><td>串口总线（半双工 RS-485）</td><td><code>device-&gt;bus_lock</code>（非递归）</td><td>线程池 worker（<code>app_device_writeFrame</code>）</td><td>—</td></tr>
+    <tr><td><code>up_buffer</code> / <code>down_buffer</code></td><td><code>app_buffer</code> 的读锁 / 写锁分离</td><td>读线程、判定线程 / paho 回调</td><td>线程池 worker</td></tr>
+    <tr><td>MQTT client 句柄</td><td><code>mqtt_mtx</code></td><td>worker（send）、连接管理线程（connect）</td><td>—</td></tr>
+    <tr><td>下行处理器表</td><td><code>g_handlers_mtx</code></td><td>启动期注册（覆盖式）</td><td>paho 接收线程</td></tr>
+    <tr><td>Modbus 采集快照</td><td><code>g_snap_mtx</code></td><td>读线程（解码后写快照）</td><td>判定线程（拷贝语义）</td></tr>
+    <tr><td>规则槽 / 模型槽邮箱</td><td><code>g_slot_mtx</code></td><td>paho 回调（锁内只 memcpy）</td><td>判定线程（每 tick 取走）</td></tr>
+    <tr><td>日志</td><td><code>log_lock</code>（rxi/log 的 <code>log_set_lock</code>）</td><td>所有线程</td><td>—</td></tr>
+    <tr><td>app_modbus 全部协议状态</td><td><b>无锁</b>（读线程独占）</td><td>读线程</td><td>读线程</td></tr>
+    <tr><td>融合策略、视觉状态、socket</td><td><b>无锁</b>（判定线程独占）</td><td>判定线程</td><td>判定线程</td></tr>
+    <tr><td>模型槽 <code>active</code> 指针</td><td><b>无锁</b>（只有 gateway-ai 能写，跨进程独占）</td><td>gateway-ai</td><td>gateway-ai、app（只读）</td></tr>
+  </tbody>
+</table>
+
+<div class="tip">
+  <b>读图要点（面试可直接用）</b>
+  <ul>
+    <li><b>为什么视觉要独立成可执行文件</b>：如果做成同一个 <code>gateway</code> 二进制加个 argv 分支，<code>-lrknnrt</code> 就是链在一起的 —— 只隔离了崩溃，没隔离动态依赖。独立文件之后，NPU runtime 出问题最多是视觉没了，<code>app</code> / <code>update</code> / <code>version</code> 一行代码都不碰。</li>
+    <li><b>为什么 daemon 对 gateway-ai 不熔断</b>：模型没部署、<code>librknnrt.so</code> 不在，这类问题重启一万次也不会好，却会把 Modbus 主链路一起拖死（实测：它找不到模型时非零退出，22 秒就能把板子送进重启循环）。</li>
+    <li><b>为什么规则换表不需要锁</b>：paho 回调只把 payload 拷进有界邮箱，解析 / 校验 / 版本门 / 落盘 / 换表 / 回执全部由判定线程在这一个执行者上完成 —— 原子性来自"只有一个执行者"，代价是生效延迟最多 200ms。</li>
+    <li><b>为什么模型必须由 gateway-ai 提交</b>：验证一个模型要真的 <code>rknn_init</code> 一次，那就要链 <code>librknnrt</code>；把它链进 <code>gateway</code> 会破坏上一条硬约束。所以 update 只负责把字节完整弄到磁盘，gateway-ai 负责"我能加载它，才允许它生效"。</li>
+  </ul>
+</div>
+
+</div>
+</body>
+</html>
