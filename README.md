@@ -1,8 +1,8 @@
 # 智能网关 · Smart Gateway
 
-跑在 **香橙派 3B（RK3566 / Armbian / aarch64）** 上的**边缘 AI 网关**：同一台设备既接 RS-485 上的
-串口设备，也接 USB 摄像头，**在本地把两路数据关联起来判断**，上行只送结论 —— 原始帧 27 MB/s，
-云端每秒只收到几十字节。
+跑在 **香橙派 3B（RK3566 / Armbian / aarch64）** 上的**边缘 AI 网关**：同一台设备既接串口上的
+Modbus 从站（物理层按 RS-485 设计），也接 USB 摄像头，**在本地把两路数据关联起来判断**，
+上行只送结论 —— 原始帧 27 MB/s，云端每秒只收到几十字节。
 
 它作为 **Modbus RTU 主站**主动轮询下游设备（另保留一套透传式私有协议的接入实现作参考），
 同时用**板载 NPU** 跑视觉推理（RKNN / YOLOv5s INT8 量化，端到端 18 fps）；判定规则与推理模型
@@ -753,10 +753,10 @@ journalctl -u gateway -f            # 跟踪日志
 |---|---|
 | 硬件 | 香橙派 3B（瑞芯微 RK3566，四核 Cortex-A55，aarch64） |
 | 系统 | Armbian（Debian 系，systemd） |
-| 串口 | `/dev/ttyS3`，UART3（设备树 overlay `uart3-m0`，40pin 引脚 27/28），9600 8N1（RS485 自动收发模块的换向延时约束，见 `app_serial.c` 顶部注释） |
+| 串口 | `/dev/ttyS3`，UART3（设备树 overlay `uart3-m0`，40pin 引脚 27/28），9600 8N1（波特率按 **RS-485 场景**选定：自动收发模块换向靠 RC 延时，9600 下最稳，见 `app_serial.c` 顶部注释。**当前从站是 PTY 模拟的，未接真设备**） |
 | 云侧 | mosquitto MQTT Broker |
 | 编译 | 板上 gcc 原生编译 / aarch64-linux-gnu-gcc + 板子 sysroot（PC 交叉） |
-| 下游设备 | Modbus RTU 从站（如 485 温湿度变送器），网关作主站轮询 |
+| 下游设备 | Modbus RTU 从站（轮询表按工业常见的 485 温湿度变送器建模；**从站一直是 PTY 模拟的**，未接真设备。演示时 `DEVICE_FILE` 指向 `/run/gateway-sim/ttyGW`，见 §5.2/§7） |
 
 ---
 
