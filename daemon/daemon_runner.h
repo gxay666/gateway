@@ -16,9 +16,9 @@
 #endif
 
 /*
- * pid 文件路径。⚠️ 必须和 Init/S99gateway 的 PID_PATH 一致。
- * 由守护进程自己在 daemon() 之后写入（见 daemon_runner.c），
- * 不是 start-stop-daemon 写的 —— 后者记下的 pid 在 daemon() fork 之后就失效了。
+ * pid 文件路径（仅后台模式使用；systemd 前台模式不写，靠 cgroup 跟踪）。
+ * 由守护进程自己在 daemon() 之后写入（见 daemon_runner.c）；
+ * 不能在 fork 之前写 —— 那个 pid 在 daemon() 之后就失效了。
  */
 #if !defined(PID_FILE)
 #define PID_FILE "/var/run/gateway.pid"
@@ -34,12 +34,17 @@
 #define SUB_PROCESS_COUNT 3
 /**
  * 守护进程的主程序
- * //1 程序后台化 daemon()
- * //2 重定向日志 把控制台的日志 重定向到日志文件
+ *
+ * @param foreground 0 = 自己 daemon() 后台化、写 pid、把日志重定向到 LOG_FILE
+ *                   （手动调试，或没有 systemd 的 rootfs 自行管理）
+ *                   1 = 前台运行，跳过上面三件事，只保留信号处理和巡检循环
+ *                   （systemd Type=simple：systemd 负责后台化、日志和重启策略）
+ *
+ * 无论哪种模式，步骤 3~6 都一样：
  * //3 注册终止信号的处理函数
  * //4 初始化 子进程
  * //5 不断检查启动子进程
  * //6 退出所有子进程
  */
-int daemon_runner_start();
+int daemon_runner_start(int foreground);
 #endif // _DAEMON_RUNNER

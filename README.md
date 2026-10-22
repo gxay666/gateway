@@ -56,7 +56,7 @@ daemon / app / update / ota / version）；**视觉推理是独立的可执行�
 下面这张图**一直展开到线程**——每一行就是一条线程：
 
 ```
-systemd ─▶ Init/S99gateway ─▶ start-stop-daemon ─▶ /usr/bin/gateway daemon
+systemd ─▶ gateway.service ─▶ /usr/bin/gateway daemon --foreground
                                                           │
 ══ ① gateway daemon ────────────────────────────────────┴──────────────────────────
    main ─ 每 2 秒巡检一轮
@@ -84,6 +84,10 @@ gateway-sim-slave.service ── 模拟 Modbus 从站（PTY），**不归守护�
    由 systemd 直接拉起（Before=gateway.service），必须先于网关就绪 ——
    否则 device 打不开，app 起不来会计入熔断，把板子送进重启循环
 ```
+
+> 板端由原生 systemd 单元 `gateway.service` 以前台模式跑这个守护进程
+> （`Type=simple` + `--foreground`，`Restart=always`）。`gateway daemon`
+> 不带 `--foreground` 的模式保留为手动调试/非 systemd 环境使用。
 
 **这 12 条线程之间的边**（谁把数据交给谁、以及靠什么保证）——左边是入口，右边是出口：
 
@@ -267,9 +271,11 @@ Modbus 模块整个零锁（`post_read` 和 `on_idle` 都在读线程上跑）�
 | | `ota_version.c` | 版本比对、SHA1 校验、`sync()` + `reboot()` |
 | | `model_ota.c` | 模型下载侧：认领任务、libcurl 下载、边下边算 sha256、写候选槽（**从不提交**，见 §4.8）|
 | | `model_store.c` | 模型槽与提交状态机：`active` 指针、元数据、**proven 缓刑**、回滚（**提交只有 `gateway-ai` 能调**）|
-| `daemon/` | `daemon_runner.c` | 守护进程主流程：后台化、日志重定向、pid 文件、巡查循环 |
+| `daemon/` | `daemon_runner.c` | 守护进程主流程：后台化 / 前台模式、日志重定向、pid 文件、巡查循环 |
 | | `daemon_sub_process.c` | 单个子进程的启动 / 巡检 / 终止（看门狗核心） |
-| `Init/` | `S99gateway` | 开机自启脚本：先做 OTA 替换，再启动守护进程 |
+| `Init/` | `gateway.service` | 原生 systemd 单元：前台守护进程 + 重启策略 |
+| | `gateway-fw-swap.service` / `.sh` | 开机换装：把 `/root/gateway.update` 换成 `/usr/bin/gateway` |
+| | `deploy.sh` | **通用部署**：备份 / 安装 / 启停 / 验证 / 生成回滚脚本 |
 | `Thirdparty/` | `log/`、`cJSON/` | 日志库、JSON 解析库（第三方，随源码内联） |
 
 ---
@@ -430,7 +436,7 @@ void (*on_idle)(struct Device *device);      // 空闲 tick —— Modbus 状态
 ③ 下载固件到 /root/gateway.update ──▶ ④ 本地 SHA1 与远端比对，不一致则删除并终止
                               │
                               ▼
-⑤ sync() ──▶ ⑥ reboot() ──▶ ⑦ 开机时 S99gateway 完成替换 —— mv 新文件到 /usr/bin/gateway
+⑤ sync() ──▶ ⑥ reboot() ──▶ ⑦ 开机时 gateway-fw-swap.service 完成替换 —— mv 新文件到 /usr/bin/gateway
 ```
 
 两处关键设计：
@@ -458,6 +464,10 @@ pid = fork(); /* 子进程里 execve("/usr/bin/gateway", {EXE_NAME, cmd_param}) 
 - `WNOHANG` 不可省：阻塞等待会让看门狗自己卡死；同时它顺带完成了收尸，避免僵尸进程。
 - 子进程用 `_exit()` 而非 `exit()`：`_exit` 不刷新 stdio 缓冲，否则会把父进程缓冲的数据重复写一份。
 - 累计异常退出超过阈值就 `reboot` 整机 —— 嵌入式现场没有人能来按复位键，重启是最后的自愈手段。
+
+> 板端由 `gateway.service` 以前台模式（`gateway daemon --foreground`）运行这个
+> supervisor，systemd 负责在它自己崩溃时拉起。`gateway daemon` 不带
+> `--foreground` 的后台模式保留为手动调试/非 systemd 环境使用。
 
 ### 4.5 编译策略：板上编译（快速验证）+ PC 交叉编译（日常）
 
@@ -660,11 +670,12 @@ make model_store_test model_ota_test app_model_test
 ### 5.3 运行模式
 
 ```bash
-./gateway app       # 主业务：Modbus 轮询 ↔ MQTT
-./gateway daemon    # 守护进程：拉起 app 和 update，崩溃自动重启
-./gateway update    # OTA 常驻模式：每 24 小时检查一次更新
-./gateway ota       # OTA 单次模式：检查一次（有新版本则下载并重启）
-./gateway version   # 打印当前版本号
+./gateway app                    # 主业务：Modbus 轮询 ↔ MQTT
+./gateway daemon                 # 守护进程（自己后台化；手动调试/非 systemd）
+./gateway daemon --foreground    # 前台守护（systemd Type=simple 用）
+./gateway update                 # OTA 常驻模式：每 24 小时检查一次更新
+./gateway ota                    # OTA 单次模式：检查一次（有新版本则下载并重启）
+./gateway version                # 打印当前版本号
 ```
 
 ### 5.4 部署到板子
@@ -679,10 +690,27 @@ sudo systemctl start gateway
 scp gateway-aarch64 root@<板子IP>:/root/gateway.update
 ssh root@<板子IP> 'reboot'
 
-# 方式三：一条命令（网关 + 视觉进程 + 模拟从站，含备份与回滚说明）
-#   Init/deploy-stage5.sh —— 当前使用的那个：比 stage4 多"建模型目录 + 首次迁移
-#                            （把升级前的裸 .rknn 纳入槽结构）+ 模型槽自检"
-sudo bash ~/gw-deploy/deploy-stage5.sh
+# 方式三：通用部署脚本（网关 + 视觉进程 + 模拟从站 + 备份/回滚）
+#
+# 在板子上编好二进制后，直接从源码树运行：
+cd ~/gw-systemd
+make -B gateway DEVICE_FILE=/run/gateway-sim/ttyGW
+make gateway-ai \
+  AI_INC="-I$HOME/jpeg-dev/usr/include -I$HOME/jpeg-dev/usr/include/aarch64-linux-gnu" \
+  AI_LIBPATH="-L$HOME/jpeg-dev/usr/lib/aarch64-linux-gnu"
+sudo bash Init/deploy.sh
+#
+# 也可以把 gateway、gateway-ai、sim_modbus_slave.py 和 Init/ 下的 unit/脚本
+# 放进一个扁平目录，再 sudo bash <该目录>/deploy.sh。
+#
+# 常用选项：
+#   --archive-log        归档旧 /root/gateway.log（默认保留并追加）
+#   --skip-model-backup  不备份 /root/models
+#   --force              跳过架构 / 设备路径检查
+#   --help
+#
+# 脚本会把旧二进制/unit/模型备份到 /root/gw-backups/<时间戳>/，
+# 并在同目录生成 rollback.sh。
 ```
 
 **从站是模拟的时候，它也得是个服务**：`gateway-sim-slave.service` 建一对 PTY 并
@@ -700,31 +728,71 @@ sudo rm /run/gateway-sim/temp               # 交回剧本循环（45s 常温 / 
 
 ### 5.5 开机自启
 
-`Init/S99gateway` 是 SysV 风格脚本，在 systemd 系统上用 unit 包装：
+板端默认用**原生 systemd**：`gateway.service` 以前台模式跑守护进程，
+systemd 负责“守护进程挂了就拉起”，守护进程负责“三个子进程的巡检与熔断”。
 
 ```ini
-# /etc/systemd/system/gateway.service
+# Init/gateway.service（部署到 /etc/systemd/system/）
 [Unit]
 Description=Gateway (MQTT <-> Serial)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target gateway-fw-swap.service
+Wants=network-online.target gateway-fw-swap.service
+StartLimitBurst=11
+StartLimitIntervalSec=1h
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/etc/init.d/S99gateway start
-ExecStop=/etc/init.d/S99gateway stop
+Type=simple
+ExecStart=/usr/bin/gateway daemon --foreground
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+WorkingDirectory=/
+StandardOutput=append:/root/gateway.log
+StandardError=append:/root/gateway.log
 
 [Install]
 WantedBy=multi-user.target
 ```
 
+`--foreground` 不能省：不带它时 `daemon_runner_start()` 会自己 `daemon()` fork 一次，
+`Type=simple` 会把“主进程退出”当成服务结束，从而反复重启。前台模式下它不写 pid
+文件、不重定向 fd（systemd 已经做了），只保留信号处理和每 2 秒的巡检循环。
+
+固件换装独立成了一个 oneshot unit（改造前这段逻辑在 S99 脚本里）：
+
+```ini
+# Init/gateway-fw-swap.service
+[Unit]
+Description=Gateway firmware swap (OTA staging)
+Before=gateway.service
+ConditionPathExists=/root/gateway.update
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gateway-fw-swap
+```
+
+它在 `gateway.service` 启动前把 `/root/gateway.update` 换成 `/usr/bin/gateway`
+（脚本见 `Init/gateway-fw-swap.sh`）。用 `Wants=` 而不是 `Requires=`：
+换装失败时旧版本还能起来。
+
+部署：
+
 ```bash
-sudo cp Init/S99gateway /etc/init.d/ && sudo chmod +x /etc/init.d/S99gateway
+sudo install -m 644 Init/gateway.service /etc/systemd/system/
+sudo install -m 644 Init/gateway-fw-swap.service /etc/systemd/system/
+sudo install -m 755 Init/gateway-fw-swap.sh /usr/local/sbin/gateway-fw-swap
 sudo systemctl daemon-reload && sudo systemctl enable --now gateway
 sudo systemctl status gateway       # 查看状态
-journalctl -u gateway -f            # 跟踪日志
+journalctl -u gateway -f            # 跟踪 systemd 侧日志
 ```
+
+> `Init/S99gateway` 已从仓库移除，systemd 是唯一部署路径。`gateway daemon`
+> （不带 `--foreground`）仍保留为手动调试模式。从旧部署升级时，
+> `Init/deploy.sh` 会把遗留的 `/etc/init.d/S99gateway` 备份到
+> `/root/S99gateway.bak-<时间戳>` 并移除 rc 链接，避免 sysv-generator 再拉起一份、
+> 和 systemd 抢同一个串口。
 
 ### 5.6 修改设备路径与网络地址
 
@@ -742,8 +810,10 @@ journalctl -u gateway -f            # 跟踪日志
 > ⚠️ 轮询表里**从站地址、寄存器地址、字段类型、倍率**四项必须和从站手册一致。
 > 猜错了不会报错，只会报出**错误的数值** —— 这是接新设备最容易踩的坑。
 
-> 注意：`daemon/daemon_sub_process.h` 的 `EXE_NAME`、`Init/S99gateway` 的 `EXE_PATH`
-> 与 `OTA_PATH` 三处路径必须互相对应 —— OTA 替换的正是守护进程运行的那个文件。
+> 注意：`daemon/daemon_sub_process.h` 的 `EXE_NAME`、`Init/gateway.service` 的
+> `ExecStart`、`Init/gateway-fw-swap.sh` 的 `EXE_PATH` / `OTA_PATH`、以及
+> `OTA/ota_http.h` 的 `OTA_LOCAL_FILE_PATH` 必须互相对应 —— OTA 替换的正是
+> 守护进程运行的那个文件。
 
 ---
 
@@ -813,8 +883,9 @@ gateway/
 ├── OTA/                # 固件在线升级（HTTP 下载 + 版本比对 + SHA1 校验）
 │                       #   与模型 OTA（model_store：模型槽、active 指针、proven 缓刑、回滚）
 ├── daemon/             # 守护进程（子进程保活 + 熔断重启 + 可选组件不拖垮整机）
-├── Init/               # 部署：S99gateway（自启脚本）、deploy-stage4.sh / deploy-stage5.sh
-│                       #       （一键部署，后者含模型目录与首次迁移）、
+├── Init/               # 部署：gateway.service（原生 systemd 单元）、
+│                       #       gateway-fw-swap.service/.sh（开机换装）、
+│                       #       deploy.sh（通用部署）、
 │                       #       gateway-sim-slave.service（模拟从站）、gateway 的 drop-in
 └── Thirdparty/         # 第三方库：log、cJSON、rknn_api.h（随仓库走，保证 ABI 对齐）
 ```

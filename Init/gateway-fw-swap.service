@@ -1,0 +1,14 @@
+# 开机换装：把 /root/gateway.update 换成 /usr/bin/gateway。
+#
+# 只在有待安装固件时运行；必须在 gateway.service 启动前完成。
+# 用 oneshot + RemainAfterExit：同一次开机内 `systemctl restart gateway`
+# 不会重复换装。
+[Unit]
+Description=Gateway firmware swap (OTA staging)
+Before=gateway.service
+ConditionPathExists=/root/gateway.update
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gateway-fw-swap

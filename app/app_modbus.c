@@ -51,8 +51,8 @@ static Device *g_device;
 /** 时钟。默认单调时钟，测试可注入 —— 否则每个超时用例都要真 sleep 300ms */
 static long (*g_now_ms)(void) = app_common_getMonoTimeMs;
 
-static const ModbusPoll *g_polls = NULL;
-static int g_poll_count = 0;
+static const ModbusPoll *g_polls = NULL; /* 轮询表 */
+static int g_poll_count = 0;             /* 轮询表长度 */
 
 /** 每条记录的下一次轮询时刻 */
 static long g_due[MODBUS_MAX_POLL];
@@ -68,8 +68,8 @@ typedef enum
 } ModbusState;
 
 static ModbusState g_state = ST_IDLE;
-static int g_cur = -1;    /* 当前事务对应的记录下标 */
-static int g_retry = 0;   /* 本事务已重试次数 */
+static int g_cur = -1;  /* 当前事务对应的记录下标 */
+static int g_retry = 0; /* 本事务已重试次数 */
 static long g_deadline_ms;
 
 /** 最近一次发出的请求 ADU，用于回显识别与日志 */
@@ -315,18 +315,21 @@ static int decode_field(const ModbusField *f, const unsigned char *regs, int reg
     switch (f->type)
     {
     case MB_U16:
-        if (off + 2 > reg_bytes) return -1;
+        if (off + 2 > reg_bytes)
+            return -1;
         *out = (float)((regs[off] << 8) | regs[off + 1]);
         return 2;
 
     case MB_I16:
-        if (off + 2 > reg_bytes) return -1;
+        if (off + 2 > reg_bytes)
+            return -1;
         // 先按 16 位有符号解释，再转 float —— 否则 0xFFFE 会变成 65534 而不是 -2
         *out = (float)(short)((regs[off] << 8) | regs[off + 1]);
         return 2;
 
     case MB_U32:
-        if (off + 4 > reg_bytes) return -1;
+        if (off + 4 > reg_bytes)
+            return -1;
         *out = (float)(((unsigned long)regs[off] << 24) |
                        ((unsigned long)regs[off + 1] << 16) |
                        ((unsigned long)regs[off + 2] << 8) |
@@ -335,7 +338,8 @@ static int decode_field(const ModbusField *f, const unsigned char *regs, int reg
 
     case MB_F32:
     {
-        if (off + 4 > reg_bytes) return -1;
+        if (off + 4 > reg_bytes)
+            return -1;
         // 线上是大端。先拼成数值，再按【主机字节序】摆回内存交给 float。
         // 用 memcpy 而不是 union/指针强转 —— 后者违反严格别名规则，
         // -O2 下会优化出难以复现的错值。
@@ -624,6 +628,7 @@ static int start_transaction(int idx)
     g_req_len = n;
     g_retry = 0;
     g_cur = idx;
+    // 发送请求并返回其结果
     return send_request();
 }
 
@@ -683,6 +688,7 @@ int app_modbus_postRead(char *data, int len)
 {
     if (len > 0)
     {
+        // 还剩的空位装不下这次新数据
         if (len > (int)sizeof(g_rx) - g_rx_len)
         {
             // Modbus 帧没有帧头，没法像 app_uart 那样「丢老保新」自愈 ——
@@ -740,6 +746,7 @@ int app_modbus_postRead(char *data, int len)
 
 void app_modbus_onIdle(Device *device)
 {
+    // 轮询表未初始化或为空
     if (g_polls == NULL || g_poll_count <= 0)
     {
         return;
@@ -749,6 +756,7 @@ void app_modbus_onIdle(Device *device)
      * tick 周期跟着状态走：等响应时调快（早点发现字节到齐），空闲时放慢。
      * app_device 每轮循环重新读 poll_timeout_ms，所以这里改了下一轮就生效。
      */
+    // 按当前状态机状态，把下一轮 poll() 的超时在「忙」和「闲」两档之间切换。
     device->poll_timeout_ms = (g_state == ST_WAIT) ? MODBUS_TICK_BUSY_MS
                                                    : MODBUS_TICK_IDLE_MS;
 
@@ -783,13 +791,16 @@ void app_modbus_onIdle(Device *device)
     }
 
     // IDLE：挑最早到点的那条记录
-    int pick = -1;
+    int pick = -1; // 最早到点的那条记录的索引
+    // 遍历所有轮询记录，找出最早到点的那条记录
     for (int i = 0; i < g_poll_count; i++)
     {
+        // 该记录还没到点
         if (g_due[i] > now)
         {
             continue;
         }
+        // 还没选过，或这条比已选中的更早到点
         if (pick < 0 || g_due[i] < g_due[pick])
         {
             pick = i;

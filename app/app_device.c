@@ -258,14 +258,14 @@ static void *read_thread_func(void *arg)
     // 顺序保证了这里不会监视到一个已经被回收、又被别人复用的 fd 号
     struct pollfd pfd;
     pfd.fd = device->fd;
-    pfd.events = POLLIN;
+    pfd.events = POLLIN; // 监视读事件
 
     while (device->is_running)
     {
         // 每轮重新读 poll_timeout_ms，不缓存到循环外 ——
         // 钩子可以在等响应时调小它、空闲时调回，白送一个动态 tick 能力
-        int tmo;
-        int pr;
+        int tmo; // 本轮 poll 的超时时间（毫秒）
+        int pr;  // poll 返回值暂存
 
         if (device->on_idle == NULL)
         {
@@ -275,9 +275,11 @@ static void *read_thread_func(void *arg)
         {
             tmo = (device->poll_timeout_ms > 0) ? device->poll_timeout_ms : 10;
         }
-
+        //&pfd, 1, tmo：监视一个 fd，监听数组首地址&pfd，超时时间 tmo 毫秒
+        // 等待设备 fd 可读，最多 tmo 毫秒
         pr = poll(&pfd, 1, tmo);
 
+        // poll 成功但 fd 被判定无效
         if (pr > 0 && (pfd.revents & POLLNVAL))
         {
             log_error("poll 报告 fd 无效，读线程退出");
@@ -286,6 +288,7 @@ static void *read_thread_func(void *arg)
         // POLLERR / POLLHUP 不在这里处理：挂断时内核缓冲里可能还有数据要
         // 排空。交给下面的 read 去决定 —— read 会返回 0 或 -1，走退避路径
 
+        // poll 返回正数：有事件发生（可能是数据、错误、挂断）
         if (pr > 0)
         {
             // 读取设备文件

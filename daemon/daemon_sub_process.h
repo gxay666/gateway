@@ -3,8 +3,8 @@
 #include <sys/types.h>
 #define MAX_FAIL_COUNT 10
 /*
- * 主程序路径。⚠️ 必须和 Init/S99gateway 的 EXE_PATH 一致 ——
- * OTA 替换的就是这个文件。
+ * 主程序路径。⚠️ 必须和 Init/gateway.service 的 ExecStart、以及
+ * Init/gateway-fw-swap.sh 的 EXE_PATH 一致 —— OTA 替换的就是这个文件。
  * 用 argv[1] 分发子命令：app / update / ota / version / daemon
  *
  * ⚠️ 用 `#if !defined` 包着，可以用 -D 覆盖 ——

@@ -1,0 +1,37 @@
+# 原生 systemd 单元（混合模式）：
+#   systemd 管“守护进程”，守护进程管 app / update / gateway-ai 三个子进程。
+#
+# 与旧写法的区别：
+#   · 旧：Type=oneshot + ExecStart=/etc/init.d/S99gateway start，
+#         脚本再用 start-stop-daemon 拉起一个自己 daemon() 的进程。
+#         ExecStart 早退了，systemd 仍认为 unit 是 active —— 守护进程本身
+#         崩了 systemd 发现不了，也不会重启。
+#   · 新：Type=simple + --foreground，systemd 直接看到 /usr/bin/gateway daemon；
+#         它挂了 systemd 会在 2 秒后拉起，stop 时按 cgroup 清理。
+#
+# ⚠️ `--foreground` 不能省：不带它时程序会自己 daemon() fork 一次，
+#    Type=simple 会把“主进程退出”当成服务结束，从而反复重启。
+#
+# 整机熔断仍由守护进程内部按“子进程累计失败 11 次”决定（见 daemon_sub_process.c）。
+# 这里**不配** StartLimitAction=reboot：守护进程自身有 bug 时重启也修不好，
+# 不应该把它变成重启循环。systemd 只负责把它拉起来。
+[Unit]
+Description=Gateway (MQTT <-> Serial)
+After=network-online.target gateway-fw-swap.service
+Wants=network-online.target gateway-fw-swap.service
+StartLimitBurst=11
+StartLimitIntervalSec=1h
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gateway daemon --foreground
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+WorkingDirectory=/
+# append: 需要 systemd >= 240（Debian 10+ / Ubuntu 20.04+）
+StandardOutput=append:/root/gateway.log
+StandardError=append:/root/gateway.log
+
+[Install]
+WantedBy=multi-user.target

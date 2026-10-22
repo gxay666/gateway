@@ -128,10 +128,21 @@ int daemon_sub_process_checkStart(SubProcess *sub_process)
  */
 void daemon_sub_process_exit(SubProcess *sub_process)
 {
-    // kill 子进程，并发送 SIGTERM 信号
-    kill(sub_process->pid, SIGTERM);
-    // 等待子进程结束
-    waitpid(sub_process->pid, NULL, 0);
+    /*
+     * ⚠️ pid == -1 表示“从未成功启动”（典型场景：gateway-ai 不存在，
+     *    checkStart 直接跳过）。此时绝不能调 kill/waitpid：
+     *      · kill(-1, SIGTERM) 在 Linux 上会向**所有有权限的进程**广播
+     *        （内核只跳过 pid 1 和调用者自己）——守护进程是 root，等于
+     *        给整机发 SIGTERM；
+     *      · waitpid(-1, ...) 会回收任意一个子进程，可能把 app 的 pid 抢走。
+     */
+    if (sub_process->pid > 0)
+    {
+        // kill 子进程，并发送 SIGTERM 信号
+        kill(sub_process->pid, SIGTERM);
+        // 等待子进程结束
+        waitpid(sub_process->pid, NULL, 0);
+    }
     // 释放内存
     free(sub_process);
 }
