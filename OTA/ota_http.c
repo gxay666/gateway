@@ -34,13 +34,14 @@ size_t write_callback(void *ptr, size_t size, size_t nmemb, void *userp)
  * 6. 释放 curl 资源
  * 7. 返回 json 数据
  */
-char *ota_http_getJson(char *url)
+char *ota_http_getJson(const char *url)
 {
     // 初始化 CURL
     CURL *curl = curl_easy_init();
     if (curl == NULL)
     {
-        perror("curl_easy_init error");
+        log_error("curl_easy_init 失败");
+        return NULL;
     }
     // 设置 URL
     curl_easy_setopt(curl, CURLOPT_URL, url);
@@ -72,25 +73,33 @@ char *ota_http_getJson(char *url)
 * 6. 释放 curl 资源
 * 7. 返回 0
 */
-int ota_http_download(char *url, char *file_path)
+int ota_http_download(const char *url, const char *file_path)
 {
     // 1 初始化一个 curl
     CURL *curl = curl_easy_init();
     if (curl == NULL)
     {
-        perror("curl_easy_init error");
+        log_error("curl_easy_init 失败");
         return -1;
     }
     // 2 给 curl 设置参数 1 url 2 接收数据的回调函数 3 接收数据的容器
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, fwrite);
     FILE *file = fopen(file_path, "wb");
+    if (file == NULL)
+    {
+        perror("打开下载文件失败");
+        curl_easy_cleanup(curl);
+        return -1;
+    }
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, file);
     // 3执行 curl
     CURLcode res = curl_easy_perform(curl);
     if (res != CURLE_OK)
     {
-        perror("curl_easy_perform error");
+        log_error("下载失败: %s", curl_easy_strerror(res));
+        fclose(file);
+        curl_easy_cleanup(curl);
         return -1;
     }
     // 4 释放资源 curl

@@ -2,7 +2,7 @@
 #define __OTA_VERSION_H
 #define VERSION_MAJOR 3 // 主版本号
 #define VERSION_MINOR 1 // 次版本号
-#define VERSION_PATCH 2 // 修订版本号
+#define VERSION_PATCH 3 // 修订版本号
 /**
 * 检查并更新程序
 *

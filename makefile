@@ -223,18 +223,51 @@ gateway-pc: $(SRCS) makefile
 	      $(filter %.c,$^) -o $@ $(IPATHS) $(LLIBS)
 
 # 交叉编译（香橙派 3B / aarch64）
-# 依赖 gcc-aarch64-linux-gnu 与 sysroot-aarch64/（从板子 rsync /lib 和 /usr）。
+# 依赖 gcc-aarch64-linux-gnu、g++-aarch64-linux-gnu 与 sysroot-aarch64/。
+# sysroot 用 make sysroot 从板子拉取（只需要一次）。
 CROSS_CC    := aarch64-linux-gnu-gcc
 CROSS_CXX   := aarch64-linux-gnu-g++
 CROSS_ROOT  := $(CURDIR)/sysroot-aarch64
+SYSROOT_HOST     ?= orangepi@192.168.63.108
+JPEG_DEV_REMOTE  ?= /home/orangepi/jpeg-dev
 CROSS_FLAGS := --sysroot=$(CROSS_ROOT) -g -O0 -Wall
-CROSS_LD    := -Wl,-rpath-link=$(CROSS_ROOT)/usr/lib/aarch64-linux-gnu \
+# -L：头文件/库在 sysroot 里的位置；-rpath-link：让链接器能顺着
+# libcurl → libssl/libssh/libnghttp2… 找到间接依赖，否则报 undefined reference。
+CROSS_LD    := -L$(CROSS_ROOT)/usr/lib/aarch64-linux-gnu \
+               -L$(CROSS_ROOT)/lib/aarch64-linux-gnu \
+               -L$(CROSS_ROOT)/usr/lib \
+               -L$(CROSS_ROOT)/lib \
+               -Wl,-rpath-link=$(CROSS_ROOT)/usr/lib/aarch64-linux-gnu \
                -Wl,-rpath-link=$(CROSS_ROOT)/lib/aarch64-linux-gnu
+
+# 从板子拉一份交叉编译用的 sysroot（只需在换板子/升级系统后重做）。
+# 排除 mesa 的 dri/（843M，链接完全用不到）；补动态 loader 的符号链接，
+# 否则加 -L sysroot/lib 后链接器会找不到 /lib/ld-linux-aarch64.so.1。
+sysroot:
+	@test ! -e $(CROSS_ROOT) || { \
+	  echo "✗ $(CROSS_ROOT) 已存在；要重建先 rm -rf $(CROSS_ROOT)"; exit 1; }
+	@command -v rsync >/dev/null 2>&1 || { echo "✗ 需要 rsync"; exit 1; }
+	mkdir -p $(CROSS_ROOT)/usr/include $(CROSS_ROOT)/usr/lib/aarch64-linux-gnu
+	rsync -a $(SYSROOT_HOST):/usr/include/ $(CROSS_ROOT)/usr/include/
+	rsync -a --exclude '/dri/' $(SYSROOT_HOST):/usr/lib/aarch64-linux-gnu/ \
+	         $(CROSS_ROOT)/usr/lib/aarch64-linux-gnu/
+	rsync -a $(SYSROOT_HOST):/usr/lib/gcc/ $(CROSS_ROOT)/usr/lib/gcc/
+	rsync -a $(SYSROOT_HOST):/usr/lib/librknnrt.so $(CROSS_ROOT)/usr/lib/
+	rsync -a $(SYSROOT_HOST):$(JPEG_DEV_REMOTE)/usr/include/ $(CROSS_ROOT)/usr/include/
+	rsync -a $(SYSROOT_HOST):$(JPEG_DEV_REMOTE)/usr/lib/aarch64-linux-gnu/ \
+	         $(CROSS_ROOT)/usr/lib/aarch64-linux-gnu/
+	ln -sfn usr/lib $(CROSS_ROOT)/lib
+	ln -sfn aarch64-linux-gnu/ld-linux-aarch64.so.1 \
+	         $(CROSS_ROOT)/usr/lib/ld-linux-aarch64.so.1
+	@echo "sysroot 就绪：$(CROSS_ROOT)"
 
 cross-compile: $(SRCS)
 	@test -d $(CROSS_ROOT) || { \
 	  echo "找不到 sysroot: $(CROSS_ROOT)"; \
-	  echo "先在板子上装好依赖，再从 PC 执行 rsync 拉取（见 docs/note.md）"; \
+	  echo "先执行 make sysroot（需要能 ssh 到板子）"; \
+	  exit 1; }
+	@command -v $(firstword $(CROSS_CC)) >/dev/null 2>&1 || { \
+	  echo "✗ 缺少 $(CROSS_CC)：sudo apt install gcc-aarch64-linux-gnu"; \
 	  exit 1; }
 	$(CROSS_CC) $(CROSS_FLAGS) $(VISION_DEF) $(DEVICE_DEF) $(RULES_DEF) $(MODEL_DEF) $(MODEL_HOST_DEF) $(filter %.c,$^) -o gateway-aarch64 $(IPATHS) $(LLIBS) $(CROSS_LD)
 	@file gateway-aarch64
@@ -277,29 +310,104 @@ ai_link_test: Test/ai_link_test.cpp ai/ai_link.cpp ai/ai_link.h $(ai_log_o) make
 	-rm $@
 
 # 视觉进程交叉编译，sysroot 检查同 cross-compile。
-gateway-ai-aarch64: $(ai_src) $(ai_hdr) makefile
+# log.c / model_store.c / cJSON.c 是 C 代码，用 CROSS_CC 编；
+# 漏掉 model_store/cJSON 会在链接阶段报一堆 undefined reference。
+gateway-ai-aarch64: $(ai_src) $(ai_hdr) \
+                    OTA/model_store.c OTA/model_store.h \
+                    Thirdparty/cJSON/cJSON.c Thirdparty/cJSON/cJSON.h makefile
 	@test -d $(CROSS_ROOT) || { \
 	  echo "找不到 sysroot: $(CROSS_ROOT)"; \
-	  echo "先在板子上装好依赖，再从 PC 执行 rsync 拉取（见 docs/note.md）"; \
+	  echo "先执行 make sysroot（需要能 ssh 到板子）"; \
+	  exit 1; }
+	@command -v $(firstword $(CROSS_CXX)) >/dev/null 2>&1 || { \
+	  echo "✗ 缺少 $(firstword $(CROSS_CXX))：sudo apt install g++-aarch64-linux-gnu"; \
 	  exit 1; }
 	@mkdir -p $(AI_BUILD)
 	$(CROSS_CC) --sysroot=$(CROSS_ROOT) -O2 -g -Wall -c Thirdparty/log/log.c \
 	            -o $(AI_BUILD)/ai_log_aarch64.o -IThirdparty
+	$(CROSS_CC) --sysroot=$(CROSS_ROOT) -O2 -g -Wall -c OTA/model_store.c \
+	            -o $(AI_BUILD)/model_store_aarch64.o -IThirdparty -IOTA $(MODEL_DEF)
+	$(CROSS_CC) --sysroot=$(CROSS_ROOT) -O2 -g -Wall -c Thirdparty/cJSON/cJSON.c \
+	            -o $(AI_BUILD)/cjson_aarch64.o -IThirdparty
 	$(CROSS_CXX) --sysroot=$(CROSS_ROOT) $(AI_FLAGS) $(AI_INC) $(VISION_DEF) \
 	             $(MODEL_DEF) $(AI_MODEL_DEF) \
-	             $(filter %.cpp,$^) $(AI_BUILD)/ai_log_aarch64.o -o $@ \
-	             $(IPATHS) $(AI_LIBS) $(CROSS_LD) $(AI_LIBPATH)
+	             $(filter %.cpp,$^) $(AI_BUILD)/ai_log_aarch64.o \
+	             $(AI_BUILD)/model_store_aarch64.o $(AI_BUILD)/cjson_aarch64.o \
+	             -o $@ $(IPATHS) $(AI_LIBS) $(CROSS_LD) $(AI_LIBPATH) -lcrypto
 	@file $@
 
+# ---------- 发布包 ----------
+# 交叉编译两个二进制，并生成 OTA 服务端需要的目录结构：
+#   build/release/fileinfo.json
+#   build/release/download/gateway
+#   build/release/download/gateway-ai
+# 用法：make release DEVICE_FILE=/run/gateway-sim/ttyGW
+RELEASE_DIR   ?= build/release
+VERSION_MAJOR := $(shell awk '/^#define VERSION_MAJOR/{print $$3}' OTA/ota_version.h)
+VERSION_MINOR := $(shell awk '/^#define VERSION_MINOR/{print $$3}' OTA/ota_version.h)
+VERSION_PATCH := $(shell awk '/^#define VERSION_PATCH/{print $$3}' OTA/ota_version.h)
+
+release:
+	@echo "== 发布 $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_PATCH)，DEVICE_FILE=$(DEVICE_FILE) =="
+	$(MAKE) -B cross-compile DEVICE_FILE="$(DEVICE_FILE)"
+	$(MAKE) -B gateway-ai-aarch64
+	@mkdir -p $(RELEASE_DIR)/download
+	cp gateway-aarch64 $(RELEASE_DIR)/download/gateway
+	cp gateway-ai-aarch64 $(RELEASE_DIR)/download/gateway-ai
+	@gw_sha=$$(sha1sum $(RELEASE_DIR)/download/gateway | cut -d' ' -f1); \
+	 ai_sha=$$(sha1sum $(RELEASE_DIR)/download/gateway-ai | cut -d' ' -f1); \
+	 printf '{"major":%s,"minor":%s,"patch":%s,"sha1":"%s","ai_sha1":"%s"}\n' \
+	        '$(VERSION_MAJOR)' '$(VERSION_MINOR)' '$(VERSION_PATCH)' \
+	        "$$gw_sha" "$$ai_sha" > $(RELEASE_DIR)/fileinfo.json
+	@echo "发布目录：$(RELEASE_DIR)"
+	@cat $(RELEASE_DIR)/fileinfo.json
+	@echo "把 $(RELEASE_DIR) 作为 HTTP 根目录：python3 -m http.server 8000"
+
+# ---------- 板端一键编译 + 部署 ----------
+# 在板子的源码树里执行（PC 上会被架构检查挡掉）：
+#   make deploy
+#
+# 编译用当前用户身份跑，只有最后的安装步骤才 sudo —— 源码树里不会留下
+# root 属主的 .o / 二进制，整条命令也只需要输入一次密码。
+#
+# 可覆盖的变量：
+#   DEPLOY_DEVICE_FILE  设备路径（默认模拟从站；真串口用 /dev/ttyS3）
+#   DEPLOY_ARGS         透传给 Init/deploy.sh，例如 --archive-log
+#   JPEG_DEV            libjpeg 头文件根目录（默认 $(HOME)/jpeg-dev）
+JPEG_DEV           ?= $(HOME)/jpeg-dev
+DEPLOY_DEVICE_FILE ?= /run/gateway-sim/ttyGW
+DEPLOY_ARGS        ?=
+DEPLOY_AI_INC      := $(if $(wildcard $(JPEG_DEV)/usr/include/jpeglib.h),-I$(JPEG_DEV)/usr/include -I$(JPEG_DEV)/usr/include/aarch64-linux-gnu)
+DEPLOY_AI_LIBPATH  := $(if $(wildcard $(JPEG_DEV)/usr/lib/aarch64-linux-gnu),-L$(JPEG_DEV)/usr/lib/aarch64-linux-gnu)
+
+deploy:
+	@test "$$(uname -m)" = aarch64 || { \
+	  echo "✗ make deploy 只用于板端原生编译（当前 $$(uname -m)）"; \
+	  echo "  PC 上请用 make cross-compile / gateway-ai-aarch64 再部署"; \
+	  exit 1; }
+	@test -f Init/deploy.sh || { echo "✗ 找不到 Init/deploy.sh（要在源码树根目录执行）"; exit 1; }
+	@test -f /usr/include/jpeglib.h || test -f "$(JPEG_DEV)/usr/include/jpeglib.h" || { \
+	  echo "✗ 缺少 jpeglib.h：装 libjpeg-dev，或把 jpeg 头文件放到 $(JPEG_DEV)"; exit 1; }
+	@echo "== [1/3] 编译 gateway（DEVICE_FILE=$(DEPLOY_DEVICE_FILE)）=="
+	$(MAKE) -B gateway DEVICE_FILE="$(DEPLOY_DEVICE_FILE)"
+	@echo "== [2/3] 编译 gateway-ai =="
+	$(MAKE) -B gateway-ai AI_INC="$(DEPLOY_AI_INC)" AI_LIBPATH="$(DEPLOY_AI_LIBPATH)"
+	@echo "== [3/3] 安装并启动（需要 sudo 密码）=="
+	sudo bash Init/deploy.sh $(DEPLOY_ARGS)
+
 # 所有测试和构建目标均声明为伪目标，避免同名文件导致 make 跳过。
-.PHONY: cross-compile clean-gateway \
+.PHONY: cross-compile sysroot release deploy clean-gateway \
         log_test cjson_test app_common_test app_message_test mqtt_test \
         app_mqtt_test app_mqtt_retry_test app_pool_test app_buffer_test app_device_test \
         app_uart_test app_device_pty_test app_modbus_test app_buffer_edge_test \
         app_pool_edge_test ota_http_test ota_version_test gateway_test \
-        ai_letterbox_test daemon_sub_process_test daemon_runner_fg_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub model_pub model_store_test model_ota_test app_model_test
+        ai_letterbox_test daemon_sub_process_test daemon_runner_fg_test ai_link_test app_fusion_test app_rules_test app_vision_ipc_test cloud_monitor rules_pub model_pub model_store_test model_ota_test app_model_test fw_swap_test
 clean-gateway:
 	rm -f gateway gateway-aarch64 gateway-ai gateway-ai-aarch64
+
+# 固件换装脚本逻辑测试：用环境变量把路径指到临时目录，不需要 root。
+fw_swap_test: Init/gateway-fw-swap.sh Test/fw-swap-test.sh makefile
+	sh Test/fw-swap-test.sh
 
 # 融合判断单测：app_fusion.c 零依赖（不碰 socket / pthread，时钟由调用方注入）。
 app_fusion_test: Test/app_fusion_test.c app/app_fusion.c app/app_fusion.h $(log) makefile

@@ -7,6 +7,7 @@
 #include "cJSON/cJSON.h"
 #include <openssl/evp.h>
 #include <sys/reboot.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 /**
@@ -15,7 +16,7 @@
  * linux 命令生成：sha1sum 文件名
  * 此函数可以利用 AI 工具帮我们生成
  */
-static char *get_file_sha(char *filepath)
+static char *get_file_sha(const char *filepath)
 {
     FILE *file = fopen(filepath, "rb");
     if (!file)
@@ -57,15 +58,90 @@ static char *get_file_sha(char *filepath)
     return outputBuffer;
 }
 /**
+ * 下载一个文件到 .part 暂存位，并用远端 SHA1 校验。
+ * @return 0 成功；-1 失败（暂存文件已删除）
+ */
+static int download_and_verify(const char *url, const char *part_path,
+                               const char *remote_sha)
+{
+    unlink(part_path);
+    if (ota_http_download(url, part_path) != 0)
+    {
+        log_error("下载失败: %s", url);
+        unlink(part_path);
+        return -1;
+    }
+
+    char *sha_local = get_file_sha(part_path);
+    if (sha_local == NULL)
+    {
+        unlink(part_path);
+        return -1;
+    }
+    log_debug("本地文件 sha1: %s", sha_local);
+    log_debug("远程文件 sha1: %s", remote_sha != NULL ? remote_sha : "(缺失)");
+
+    int ok = (remote_sha != NULL && strcmp(sha_local, remote_sha) == 0);
+    free(sha_local);
+    if (!ok)
+    {
+        log_error("SHA1 校验失败: %s", part_path);
+        unlink(part_path);
+        return -1;
+    }
+    return 0;
+}
+
+/**
+ * 写升级清单。清单是“这次升级可以换装”的唯一提交点：
+ * 先写临时文件、fsync、再原子 rename，避免半截清单被 fw-swap 读到。
+ *
+ * 格式（每行）：<名字> <暂存路径> <sha1>
+ */
+static int write_manifest(const char *gw_sha, const char *ai_sha)
+{
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", OTA_MANIFEST_PATH);
+
+    FILE *fp = fopen(tmp, "w");
+    if (fp == NULL)
+    {
+        perror("创建升级清单失败");
+        return -1;
+    }
+    fprintf(fp, "# gateway-ota v2\n");
+    fprintf(fp, "gateway %s %s\n", OTA_LOCAL_FILE_PATH, gw_sha);
+    if (ai_sha != NULL)
+    {
+        fprintf(fp, "gateway-ai %s %s\n", OTA_AI_LOCAL_FILE_PATH, ai_sha);
+    }
+    if (fflush(fp) != 0 || fsync(fileno(fp)) != 0)
+    {
+        perror("写入升级清单失败");
+        fclose(fp);
+        unlink(tmp);
+        return -1;
+    }
+    fclose(fp);
+
+    if (rename(tmp, OTA_MANIFEST_PATH) != 0)
+    {
+        perror("提交升级清单失败");
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/**
 * 检查并更新程序
 * 1. 获取远程版本信息
 * 2. 解析版本信息 json, 得到远程的各级版本号
 * 3. 比较远程和本地的版本号，如果远程版本号不大于本地版本号，则无需更新
-* 4. 如果远程版本号大于本地版本号，则下载远程程序（固件）
-* 5. 下载完成后，生成文件的 SHA1 哈希值， 同时得到远程版本信息中的 SHA1 哈希值
-相同
-* 6. 如果这 2 个哈希值相同，才认可下载的新版本，否则删除它，更新失败
-* 7. 重启系统，加载新版本运行（由脚本来处理）
+* 4. 如果远程版本号大于本地版本号，则下载远程程序（gateway + 可选 gateway-ai）
+* 5. 每个文件下载后都与远端 SHA1 比对，任何一项失败就整批放弃
+* 6. 全部通过后写升级清单（内含两个文件的路径和 SHA1）
+* 7. sync + reboot，由开机脚本按清单换装
 */
 int ota_version_checkUpdate()
 {
@@ -76,11 +152,39 @@ int ota_version_checkUpdate()
         return -1;
     }
     log_debug("获取到的版本信息: %s", json);
-    // 解析版本信息
+
     cJSON *root = cJSON_Parse(json);
-    int version_major = cJSON_GetObjectItem(root, "major")->valueint;
-    int version_minor = cJSON_GetObjectItem(root, "minor")->valueint;
-    int version_patch = cJSON_GetObjectItem(root, "patch")->valueint;
+    if (root == NULL)
+    {
+        log_error("版本信息不是合法 JSON");
+        free(json);
+        return -1;
+    }
+
+    cJSON *j_major = cJSON_GetObjectItem(root, "major");
+    cJSON *j_minor = cJSON_GetObjectItem(root, "minor");
+    cJSON *j_patch = cJSON_GetObjectItem(root, "patch");
+    cJSON *j_sha   = cJSON_GetObjectItem(root, "sha1");
+    cJSON *j_ai    = cJSON_GetObjectItem(root, "ai_sha1");
+    if (!cJSON_IsNumber(j_major) || !cJSON_IsNumber(j_minor) ||
+        !cJSON_IsNumber(j_patch) || !cJSON_IsString(j_sha))
+    {
+        log_error("版本信息缺字段（major/minor/patch/sha1）");
+        free(json);
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    int version_major = j_major->valueint;
+    int version_minor = j_minor->valueint;
+    int version_patch = j_patch->valueint;
+    const char *sha_remote = j_sha->valuestring;
+    /* ai_sha1 可选：老服务端没有这个字段时只升级 gateway。 */
+    const char *ai_sha_remote =
+        (cJSON_IsString(j_ai) && j_ai->valuestring[0] != '\0')
+            ? j_ai->valuestring
+            : NULL;
+
     log_debug("远程版本信息: %d.%d.%d", version_major, version_minor,
               version_patch);
     if (VERSION_MAJOR > version_major || (VERSION_MAJOR == version_major && VERSION_MINOR > version_minor) || (VERSION_MAJOR == version_major && VERSION_MINOR == version_minor && VERSION_PATCH >= version_patch))
@@ -91,39 +195,74 @@ int ota_version_checkUpdate()
         return 0;
     }
     log_debug("当前版本不是最新版本, 需要更新");
-    // 下载远程最新版本程序
-    unlink(OTA_LOCAL_FILE_PATH);
-    int result = ota_http_download(OTA_URL_DOWNLOAD,
-                                   OTA_LOCAL_FILE_PATH);
-    if (result != 0)
+
+    /*
+     * 先把两个二进制都下到 .part 并校验，全部通过后才写清单。
+     * 任何一步失败都删掉全部暂存文件 —— 绝不能留下“gateway 换了、
+     * gateway-ai 没换”的半套版本。
+     */
+    unlink(OTA_GW_PART_PATH);
+    unlink(OTA_AI_PART_PATH);
+    unlink(OTA_MANIFEST_PATH);
+
+    int ret = -1;
+    if (download_and_verify(OTA_URL_DOWNLOAD, OTA_GW_PART_PATH,
+                            sha_remote) != 0)
     {
-        log_error("下载新版本失败");
-        free(json);
-        cJSON_Delete(root);
+        log_error("gateway 下载或校验失败");
+        goto cleanup;
+    }
+    if (ai_sha_remote != NULL &&
+        download_and_verify(OTA_URL_DOWNLOAD_AI, OTA_AI_PART_PATH,
+                            ai_sha_remote) != 0)
+    {
+        log_error("gateway-ai 下载或校验失败");
+        goto cleanup;
+    }
+
+    /*
+     * 两个文件都校验通过后，才从 .part 落到最终暂存路径。
+     * 最终路径故意沿用旧名字（/root/gateway.update、/root/gateway-ai.update），
+     * 这样即使板子上还是旧版 fw-swap（只认 /root/gateway.update），
+     * gateway 也至少能升级，不会出现“下载成功但什么都没换”的空转。
+     *
+     * 先提交 AI 再提交 gateway：万一掉电停在两次 rename 之间，gateway 还是
+     * 旧版本，下一轮 OTA 会重新下载两个文件；反过来先换 gateway 的话，
+     * 版本号已经变新，OTA 会认为已是最新，AI 就永远停在旧版本了。
+     */
+    if (ai_sha_remote != NULL &&
+        rename(OTA_AI_PART_PATH, OTA_AI_LOCAL_FILE_PATH) != 0)
+    {
+        perror("提交 gateway-ai 暂存文件失败");
+        goto cleanup;
+    }
+    if (rename(OTA_GW_PART_PATH, OTA_LOCAL_FILE_PATH) != 0)
+    {
+        perror("提交 gateway 暂存文件失败");
+        unlink(OTA_AI_LOCAL_FILE_PATH);
+        goto cleanup;
+    }
+    if (write_manifest(sha_remote, ai_sha_remote) != 0)
+    {
+        goto cleanup;
+    }
+    ret = 0;
+
+cleanup:
+    if (ret != 0)
+    {
+        unlink(OTA_GW_PART_PATH);
+        unlink(OTA_AI_PART_PATH);
+        unlink(OTA_MANIFEST_PATH);
+    }
+    free(json);
+    cJSON_Delete(root);
+
+    if (ret != 0)
+    {
         return -1;
     }
-    // 生成本地文件的验证码
-    char *sha_local = get_file_sha(OTA_LOCAL_FILE_PATH);
-    // 与远程文件验证码比较，如果相同才认可当前文件
-    char *sha_remote = cJSON_GetObjectItem(root, "sha1")->valuestring;
-    log_debug("本地文件 sha1: %s", sha_local);
-    log_debug("远程文件 sha1: %s", sha_remote);
-    if (strcmp(sha_local, sha_remote) == 0)
-    {
-        log_debug("下载文件验证成功");
-        free(json);
-        free(sha_local);
-        cJSON_Delete(root);
-    }
-    else
-    {
-        log_error("下载文件验证失败");
-        free(json);
-        free(sha_local);
-        cJSON_Delete(root);
-        unlink(OTA_LOCAL_FILE_PATH);
-        return -1;
-    }
+
     /*
      * 必须先 sync 再 reboot，顺序不能反、也不能省。
      *
@@ -133,8 +272,7 @@ int ota_version_checkUpdate()
      * 把整条关机流程绕过去了。
      *
      * 后果：刚下载的新版本还躺在 page cache 里没落盘，重启后就没了 ——
-     * 症状正是「下载成功、SHA1 校验通过、重启后版本却没变」，
-     * /root/gateway.update 也消失，开机脚本自然找不到它。
+     * 症状正是「下载成功、SHA1 校验通过、重启后版本却没变」。
      */
     sync();
     reboot(RB_AUTOBOOT);

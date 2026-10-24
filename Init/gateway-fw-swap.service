@@ -1,12 +1,14 @@
-# 开机换装：把 /root/gateway.update 换成 /usr/bin/gateway。
+# 开机换装：按 /root/gateway.update.manifest 把 gateway / gateway-ai
+# 换到 /usr/bin。
 #
-# 只在有待安装固件时运行；必须在 gateway.service 启动前完成。
+# 必须在 gateway.service 启动前完成。脚本自己在没有待安装文件时直接退出；
+# 不配 ConditionPathExists 是因为新流程的暂存文件是 .part + manifest，
+# 旧流程的 /root/gateway.update 也要兼容。
 # 用 oneshot + RemainAfterExit：同一次开机内 `systemctl restart gateway`
 # 不会重复换装。
 [Unit]
 Description=Gateway firmware swap (OTA staging)
 Before=gateway.service
-ConditionPathExists=/root/gateway.update
 
 [Service]
 Type=oneshot

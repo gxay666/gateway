@@ -161,10 +161,16 @@ if [ -f /etc/init.d/S99gateway ]; then
     echo "· 已移除旧的 /etc/init.d/S99gateway（备份在 $BAK/S99gateway）"
 fi
 
-if [ -f /root/gateway.update ]; then
-    mv -f /root/gateway.update "$BAK/gateway.update"
-    echo "· 待安装固件已移到 $BAK/gateway.update（避免覆盖本次部署）"
-fi
+# 待安装的 OTA 暂存也要挪走：否则下次开机 fw-swap 会把刚部署的二进制
+# 又换回 OTA 暂存的版本（新协议有 gateway / gateway-ai / 清单三组文件）。
+for f in gateway.update gateway-ai.update \
+         gateway.update.part gateway-ai.update.part \
+         gateway.update.manifest gateway.update.manifest.tmp; do
+    if [ -e "/root/$f" ]; then
+        mv -f "/root/$f" "$BAK/$f"
+        echo "· 待安装固件/清单已移到 $BAK/$f（避免覆盖本次部署）"
+    fi
+done
 
 # ── 安装 ───────────────────────────────────────────────────────
 say "安装二进制与 unit"
