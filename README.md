@@ -9,7 +9,7 @@ Modbus 从站（物理层按 RS-485 设计），也接 USB 摄像头，**在本�
 都能**从云端远程下发**：校验 → 落盘 → 原子生效 → 应用回执，不用跑现场。
 配套 OTA 远程升级与进程守护，可在无人值守的现场长期运行。
 
-纯 C（C99 + POSIX），不使用任何应用框架 —— Modbus 协议栈、线程池、双缓冲、串口分帧器、
+主程序纯 C（C99 + POSIX），视觉进程用 C++（`-fno-exceptions -fno-rtti`），不使用任何应用框架 —— Modbus 协议栈、线程池、双缓冲、串口分帧器、
 OTA 闭环、看门狗、规则与模型的控制面全部手写。当前版本 **3.1.3**。
 
 ---
@@ -125,7 +125,7 @@ gateway-sim-slave.service ── 模拟 Modbus 从站（PTY），**不归守护�
 | 线程 | 创建于 | 干什么 | 阻塞在 | 被谁唤醒 |
 |---|---|---|---|---|
 | main | [main.c](main.c) → `app_runner_run` | 各模块 init 完就空转，只负责收终止信号 | `sleep(1)` | SIGTERM / SIGINT |
-| 读线程 | [app_device.c:557](app/app_device.c#L557) | `poll`→`read`→`post_read` 分帧→`up_buffer`；**poll 超时时回调 `on_idle`，Modbus 主站状态机就住在里面** | `poll(fd, 10ms)` | 串口有数据 / tick 超时 |
+| 读线程 | [app_device.c:560](app/app_device.c#L560) | `poll`→`read`→`post_read` 分帧→`up_buffer`；**poll 超时时回调 `on_idle`，Modbus 主站状态机就住在里面** | `poll(fd, 10ms)` | 串口有数据 / tick 超时 |
 | 线程池 ×5 | [app_pool.c:110](app/app_pool.c#L110) | `mq_receive` 取任务执行：`send_task_func`（上行→MQTT）/ `write_task_func`（下行→串口） | `mq_receive` | `/app_pool_mq` 有新任务 |
 | MQTT 重连线程 | [app_mqtt.c:436](app/app_mqtt.c#L436) | 退避 `connect` + 订阅 3 个下行主题，断线自愈 | 退避 `sleep` | 退避到期 / `mqtt_stop` |
 | 判定线程 | [app_vision.c:631](app/app_vision.c#L631) | 收视觉结论 → 换规则表 → 处理模型命令 → 融合判定 → 上行 conn_type 4/5/6/7 | `poll(200ms)` | 视觉结论到达 / 200ms tick |
@@ -454,9 +454,17 @@ void (*on_idle)(struct Device *device);      // 空闲 tick —— Modbus 状态
 ```
 
 `ai_sha1` 可选：老服务端没有这个字段时只升级 `gateway`，保持兼容。两个文件先落到
-`.part`，全部校验通过才写清单；清单是原子写入的，`fw-swap` 只认清单，因此不会出现
-“gateway 换了、gateway-ai 没换”的半套版本。旧版单文件流程
-（`/root/gateway.update`）仍然兼容，方便手工 scp 调试。
+`.part`，全部校验通过才写清单；清单是原子写入的，新版 `fw-swap` 以清单作为成对换装的
+提交点，因此不会出现“gateway 换了、gateway-ai 没换”的半套版本；没有清单时走 legacy
+单文件分支。旧版单文件流程（`/root/gateway.update`）仍然兼容，方便手工 scp 调试。
+
+两个文件都校验通过后，**先提交 AI、再提交 gateway**：掉电停在两次 rename 之间时，
+gateway 还是旧版本，下一轮 OTA 会重新下载两个文件；反过来先换 gateway，编译期版本号
+已经变新，OTA 会认为“已是最新”，AI 就可能永远停在旧版本。
+
+> **已验证**（2026-10-24）：板端 3.1.2 → 3.1.3，一次 OTA 同时换掉 `gateway` 与
+> `gateway-ai`；`gateway-fw-swap` 返回 `Result=success`，旧版本保留在
+> `/root/gateway.old`、`/root/gateway-ai.old`，清单和 `.part` 全部清理。
 
 两处关键设计：
 
@@ -494,7 +502,8 @@ pid = fork(); /* 子进程里 execve("/usr/bin/gateway", {EXE_NAME, cmd_param}) 
 
 - **首次上板 / 快速验证 —— 直接在板子上编**：`sudo apt install build-essential
   libpaho-mqtt-dev libcurl4-openssl-dev libssl-dev`，然后 `make gateway`。
-  板子的 gcc 编出来天然是 aarch64，**不用搬 sysroot**；三千多行在四核 A55 上十几秒就编完。
+  板子的 gcc 编出来天然是 aarch64，**不用搬 sysroot**；主程序约 8900 行（不含 Thirdparty），
+  四核 A55 上原生编译即可。
 - **日常开发 —— PC 交叉编译**：改代码不用等板子，见下。
 
 ```bash
@@ -667,6 +676,7 @@ sudo apt install gcc build-essential libpaho-mqtt-dev libcurl4-openssl-dev libss
 sudo apt install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu rsync   # 交叉编译用
 
 # 从板子拉一份交叉编译 sysroot（只需一次；换板子 / 升级系统后重做）
+# 需要能 ssh 到板子；默认 orangepi@192.168.63.108，可用 SYSROOT_HOST=<user@ip> 覆盖
 make sysroot
 
 # 板子（运行时）
@@ -701,6 +711,7 @@ make cloud_monitor        # 「云端视角」：订阅上行并把 hex 解回�
 make rules_pub model_pub  # 下行控制面：发规则 / 发模型命令（见 §4.7、§4.8）
 make app_modbus_test app_fusion_test app_rules_test app_vision_ipc_test ai_link_test …
 make model_store_test model_ota_test app_model_test
+make fw_swap_test         # 换装脚本：成对换装 / SHA1 失败 / legacy / 单 gateway
 ```
 
 ### 5.3 运行模式
@@ -720,6 +731,7 @@ make model_store_test model_ota_test app_model_test
 # 方式一：直接替换（调试用，停机几秒）
 sudo systemctl stop gateway
 scp gateway-aarch64 root@<板子IP>:/usr/bin/gateway
+scp gateway-ai-aarch64 root@<板子IP>:/usr/bin/gateway-ai   # AI 也变了才需要
 sudo systemctl start gateway
 
 # 方式二：复用 OTA 的替换路径
@@ -774,6 +786,20 @@ sudo bash Init/deploy.sh
 # 并在同目录生成 rollback.sh。待安装的 OTA 暂存（*.update / *.part /
 # *.manifest）也会被移到备份目录，避免下次开机把刚部署的二进制换回旧版本。
 ```
+
+#### OTA 发布清单
+
+1. **改版本号**：`OTA/ota_version.h` 的 `VERSION_PATCH`。不改的话，服务端版本不高于本地，板子直接跳过。
+2. **生成发布目录**：`make release DEVICE_FILE=/run/gateway-sim/ttyGW`。
+3. **起 HTTP 服务**：把 `build/release/` 作为根目录（`fileinfo.json` +
+   `download/gateway` + `download/gateway-ai`），并确保板子能访问 `OTA/ota_http.h`
+   里写死的地址（默认 `192.168.63.181:8000`）；不在这个地址就改头文件后重新编译。
+4. **触发**：板子上 `sudo /usr/bin/gateway ota`，或等 `gateway update` 的 24 小时巡检。
+   下载 + 双 SHA1 校验通过后会自动重启，不需要手动 reboot。
+5. **核对**：`gateway version`、`/usr/bin/gateway{,-ai}` 的 BuildID、`/root/*.old`、
+   清单和 `.part` 是否清理。
+6. **回滚**：停服务 → 把 `/root/gateway.old` / `/root/gateway-ai.old` 换回 `/usr/bin`
+   → 起服务；回滚前先停 OTA 服务，否则 24 小时巡检会再升回去。
 
 **从站是模拟的时候，它也得是个服务**：`gateway-sim-slave.service` 建一对 PTY 并
 常驻应答（温度按剧本循环，或写 `/run/gateway-sim/temp` 立刻覆盖）。这不是洁癖 ——
@@ -938,7 +964,7 @@ journalctl -u gateway -f            # 跟踪 systemd 侧日志
 ```
 gateway/
 ├── main.c              # 入口：按 argv[1] 分发到 app / daemon / update / ota / version
-├── makefile            # 构建：本机编译、交叉编译、单元测试目标
+├── makefile            # 构建：本机编译、交叉编译（sysroot / release）、单元测试目标
 ├── app/                # 主业务：Modbus 主站、设备抽象、串口、缓冲、线程池、MQTT、
 │                       #          视觉接入（app_vision）、融合判断（app_fusion）、
 │                       #          规则下发控制面（app_rules）、模型 OTA 控制面（app_model）
@@ -952,7 +978,7 @@ gateway/
 │                       #       gateway-fw-swap.service/.sh（开机换装）、
 │                       #       deploy.sh（通用部署）、
 │                       #       gateway-sim-slave.service（模拟从站）、gateway 的 drop-in
-└── Thirdparty/         # 第三方库：log、cJSON、rknn_api.h（随仓库走，保证 ABI 对齐）
+└── Thirdparty/         # 第三方库：log、cJSON、rknpu2/rknn_api.h（随仓库走，保证 ABI 对齐）
 ```
 
 > 本仓库只收录网关主体代码。`makefile` 中的 `*_test` 目标依赖开发时使用的 `Test/` 目录，
